@@ -126,21 +126,28 @@ All healthchecks use `interval: 10s`, `timeout: 3s`, `retries: 3`, `start_period
 `GET /ready` on the gateway (`:8080`) and orders (`:8081`) reports `not ready`
 when telemetry export has failed. It checks both span and log export failures;
 the gateway also checks database connectivity and injected faults. The response
-includes cumulative counters:
+includes cumulative counters and, on the gateway, the injected collector fault:
 
 ```json
 {
   "status": "ready",
-  "service": "orders",
+  "service": "gateway",
   "span_export_failures": 0,
-  "log_export_failures": 0
+  "log_export_failures": 0,
+  "collector_down": false
 }
 ```
 
 A non-zero counter remains until the process restarts, so `/ready` stays
-degraded after an export outage. Inspect
+degraded after a genuine export outage. Inspect
 `docker compose -f compose.yaml -f compose.local.yaml logs <service>` for
 `Export.Failed.Exhausted`, `BatchLogProcessor`, or `BatchSpanProcessor` warnings.
+
+`collector_down: true` means the injected `otel-collector-down` fault is active:
+span and log exporters refuse to send telemetry and `/ready` reports "not ready"
+while `/health` stays healthy. Unlike a genuine outage, the injected fault does
+not increment the counters, so `DELETE /faults/otel-collector` restores export
+and readiness without a restart.
 
 Startup failures produce actionable diagnostics via `docker compose logs <service>`.
 
@@ -375,7 +382,9 @@ installed and is therefore also exported as an OTLP log record.
   never silently dropped. Inspect them with
   `docker compose -f compose.yaml -f compose.local.yaml logs otel-collector`.
 - Gateway/Orders-side export failures are logged by the application and are
-  never fatal to the application.
+  never fatal to the application. The injected `otel-collector-down` fault
+  refuses exports at the gateway and surfaces both in exporter warnings and as
+  `collector_down: true` on `/ready`.
 - If any service reports `unhealthy` in `docker compose -f compose.yaml -f
   compose.local.yaml ps`, telemetry export is degraded or unavailable; check
   `docker compose -f compose.yaml -f compose.local.yaml logs <service>`.
