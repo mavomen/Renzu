@@ -334,6 +334,8 @@ Acceptance criteria:
 
 Dependencies: F-006, F-007, F-008. (F-006 and F-007 provide the instrumentation and export path; F-008 is required to verify the connected trace.)
 
+Verification: gateway and orders integration tests assert that inbound trace context becomes the server span's parent and that the injected downstream header carries the gateway span ID. `scripts/e2e-log-trace-correlation.sh` fetches the Tempo trace by ID and asserts spans from both services with orders parented to the gateway span.
+
 ### F-013: Log Pipeline and Trace Correlation
 
 **Status:** `DONE`

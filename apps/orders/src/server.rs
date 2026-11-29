@@ -1,9 +1,12 @@
 use axum::extract::{Extension, Path};
 use axum::{response::Json, routing::get, Router};
+use opentelemetry::trace::TraceContextExt as _;
+use opentelemetry_http::HeaderExtractor;
 use serde::Serialize;
 use serde_json::json;
 use std::net::SocketAddr;
 use tracing::{info, instrument, Span};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -33,12 +36,19 @@ pub fn app(telemetry: Telemetry) -> Router {
         .layer(Extension(telemetry))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
-                tracing::span!(
+                let parent_context = opentelemetry::global::get_text_map_propagator(|propagator| {
+                    propagator.extract(&HeaderExtractor(req.headers()))
+                });
+                let span = tracing::span!(
                     tracing::Level::INFO,
                     "http.request",
                     method = %req.method(),
                     route = %req.uri().path(),
-                )
+                );
+                if parent_context.span().span_context().is_valid() {
+                    let _ = span.set_parent(parent_context);
+                }
+                span
             }),
         )
 }

@@ -292,6 +292,12 @@ impl Telemetry {
     }
 
     pub fn init(log_level: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        // Extract inbound W3C Trace Context so this service's spans join the
+        // caller's trace instead of starting a separate root.
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+
         let endpoint = std::env::var("RENZU_OTLP_ENDPOINT")
             .unwrap_or_else(|_| DEFAULT_OTLP_ENDPOINT.to_string());
         let environment =

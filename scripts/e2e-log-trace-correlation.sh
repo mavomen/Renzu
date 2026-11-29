@@ -9,8 +9,8 @@ set -euo pipefail
 #
 # The script sends one traced gateway request with a unique order ID, finds the
 # matching application log in Loki, reads its native trace ID, and asserts that
-# the same trace ID is retrievable from Tempo with a span for that order ID.
-# Compose is left running.
+# the same trace ID is retrievable from Tempo with spans from both services and
+# the orders span parented to the gateway span. Compose is left running.
 
 GATEWAY_URL="${RENZU_GATEWAY_URL:-http://127.0.0.1:8080}"
 LOKI_URL="${RENZU_LOKI_URL:-http://127.0.0.1:3100}"
@@ -137,28 +137,83 @@ def normalize_trace_id(value):
     return raw.lower()
 
 
-candidates = []
+def normalize_span_id(value):
+    """Tempo returns OTLP JSON span IDs as base64."""
+    raw = str(value).strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) == 8:
+            return decoded.hex()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def service_name(batch):
+    for attribute in batch.get("resource", {}).get("attributes", []):
+        if attribute.get("key") == "service.name":
+            value = attribute_value(attribute)
+            if value:
+                return value
+    # Tempo may omit resource attributes in its trace response. Both services
+    # name their tracer after the service, so the instrumentation scope is a
+    # reliable fallback discriminator.
+    for scope_span in batch.get("scopeSpans", []):
+        name = scope_span.get("scope", {}).get("name", "")
+        if name:
+            return name
+    return ""
+
+
+route = f"/order/{probe}"
+gateway_span = None
+orders_span = None
+trace_matched = False
 for batch in data.get("batches", []):
+    service = service_name(batch)
     for scope_span in batch.get("scopeSpans", []):
         for span in scope_span.get("spans", []):
+            if normalize_trace_id(span.get("traceId", "")) != trace_id:
+                continue
+            trace_matched = True
+            if span.get("name") != "http.request":
+                continue
             attributes = {
                 attribute.get("key", ""): attribute_value(attribute)
                 for attribute in span.get("attributes", [])
             }
-            if attributes.get("order.id") == probe or attributes.get("route") == f"/order/{probe}":
-                candidates.append(span)
+            if attributes.get("route") != route:
+                continue
+            if service == "gateway" and gateway_span is None:
+                gateway_span = span
+            if service == "orders" and orders_span is None:
+                orders_span = span
 
-for span in candidates:
-    if normalize_trace_id(span.get("traceId", "")) == trace_id:
-        print(f"PASS: Loki log and Tempo trace {trace_id} share the traced request {probe}")
-        raise SystemExit(0)
+if not trace_matched:
+    print(f"FAIL: no span for {probe} has trace ID {trace_id}", file=sys.stderr)
+    raise SystemExit(1)
 
-if candidates:
-    found = [normalize_trace_id(span.get("traceId", "")) for span in candidates]
-    print(f"FAIL: no span for {probe} has trace ID {trace_id}; found {found}", file=sys.stderr)
-else:
-    print("FAIL: no Tempo span found for probe", probe, file=sys.stderr)
-raise SystemExit(1)
+if gateway_span is None or orders_span is None:
+    print(
+        f"FAIL: trace {trace_id} needs both gateway and orders spans for {route}; "
+        f"found gateway={gateway_span is not None}, orders={orders_span is not None}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+gateway_id = normalize_span_id(gateway_span.get("spanId", ""))
+orders_parent = normalize_span_id(orders_span.get("parentSpanId", ""))
+if not gateway_id or orders_parent != gateway_id:
+    print(
+        f"FAIL: orders span parent {orders_parent} does not match gateway span {gateway_id}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+print(
+    f"PASS: Loki log, gateway span, and orders span share trace {trace_id}; "
+    f"orders is parented to gateway span {gateway_id}"
+)
 ' "$PROBE_ID" "$trace_id"
 
 echo "==> log/trace correlation verification complete"

@@ -150,10 +150,11 @@ cargo run -p renzu -- compare <baseline-run-id> <comparison-run-id>
 
 A load test writes `./reports/<run-id>.json` (override with
 `RENZU_REPORTS_DIR`). Reports include Tempo API and Grafana Explore links for
-error and slowest requests. The links use client-generated `traceparent` IDs and
-are best-effort: no global W3C propagator is installed in the services, so a
-link may not resolve to a service span. Set `RENZU_TEMPO_URL` and
-`RENZU_GRAFANA_URL` if those services are not on their default loopback ports.
+error and slowest requests. The links use client-generated `traceparent` IDs;
+the services extract and inject W3C Trace Context, so gateway and orders spans
+share that trace ID. Links remain best-effort because they depend on export
+timing. Set `RENZU_TEMPO_URL` and `RENZU_GRAFANA_URL` if those services are not
+on their default loopback ports.
 
 `up`, `status`, and `down` use `compose.yaml` with the `compose.local.yaml`
 overlay from the current directory unless `RENZU_COMPOSE_FILE` or
@@ -186,9 +187,8 @@ exporters and must target `4318`.
 - Loki labels application OTLP log streams `service_name=unknown_service`;
   `traceid` and `spanid` are in the log line, not indexed labels. Grafana has a
   log-to-trace derived field, but trace-to-log UI linking is not configured.
-- Trace propagation to the downstream orders service is forwarded as a header,
-  but no global W3C propagator is installed, so the two services can appear as
-  separate traces.
+- Requests that arrive without a valid `traceparent` start a new root trace in
+  the gateway; only requests carrying trace context are joined across services.
 - Workspace tests assume no application is already bound to the gateway and
   orders loopback ports. Stop `gateway` and `orders` before running
   `cargo test --workspace` against a live Compose stack.

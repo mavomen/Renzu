@@ -36,6 +36,8 @@ fn blocking_telemetry_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
 struct OtlpSpan {
     name: String,
     trace_id: String,
+    span_id: String,
+    parent_span_id: String,
     attributes: HashMap<String, String>,
 }
 
@@ -108,12 +110,16 @@ async fn log_and_trace_share_trace_id() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
@@ -185,6 +191,7 @@ async fn log_and_trace_share_trace_id() {
         .unwrap();
 
     let response = router
+        .clone()
         .oneshot(request)
         .await
         .expect("service should respond");
@@ -234,6 +241,39 @@ async fn log_and_trace_share_trace_id() {
         "log trace_id should match span trace_id"
     );
     assert!(!log.span_id.is_empty(), "log record should have span_id");
+
+    // A second request carrying trace context must join the caller's trace and
+    // parent the orders server span to the remote span.
+    let client_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let client_span_id = "00f067aa0ba902b7";
+    let traced_request = Request::builder()
+        .uri("/order/42")
+        .method("GET")
+        .header(
+            "traceparent",
+            format!("00-{client_trace_id}-{client_span_id}-01"),
+        )
+        .body(axum::body::Body::empty())
+        .expect("test request should build");
+    let traced_response = router
+        .oneshot(traced_request)
+        .await
+        .expect("service should respond");
+    assert_eq!(traced_response.status(), StatusCode::OK);
+    drop(traced_response);
+    telemetry.force_flush();
+
+    let received: Vec<OtlpSpan> = spans.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let server_span = received
+        .iter()
+        .find(|span| {
+            span.name == "http.request"
+                && span.attributes.get("route") == Some(&"/order/42".to_string())
+        })
+        .expect("expected orders http.request span to be exported");
+    assert_eq!(server_span.trace_id, client_trace_id);
+    assert_eq!(server_span.parent_span_id, client_span_id);
+    assert_eq!(server_span.span_id.len(), 16, "span ID should be 8 bytes");
 
     drop(receiver);
     std::env::remove_var("RENZU_OTLP_ENDPOINT");

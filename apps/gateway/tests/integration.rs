@@ -4,7 +4,7 @@ use axum::{
 };
 
 use gateway::telemetry::{Redacted, Telemetry};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper_util::rt::TokioIo;
 use opentelemetry_proto::tonic::{
     collector::logs::v1::ExportLogsServiceRequest, collector::trace::v1::ExportTraceServiceRequest,
@@ -39,6 +39,8 @@ fn blocking_telemetry_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
 struct OtlpSpan {
     name: String,
     trace_id: String,
+    span_id: String,
+    parent_span_id: String,
     attributes: HashMap<String, String>,
 }
 
@@ -98,12 +100,16 @@ async fn health_span_exported_to_otlp_receiver() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
@@ -217,12 +223,16 @@ async fn error_span_exported_to_otlp_receiver() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
@@ -644,6 +654,181 @@ async fn order_forward_propagates_traceparent() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn order_forward_injects_gateway_trace_context() {
+    let _guard = telemetry_test_guard().await;
+
+    // Local OTLP receiver for the gateway's exported span.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test receiver should bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let endpoint = format!("http://{addr}/v1/traces");
+    let spans: Arc<Mutex<Vec<OtlpSpan>>> = Arc::new(Mutex::new(Vec::new()));
+    let spans_svc = spans.clone();
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let spans = spans_svc.clone();
+        async move {
+            if req.method() == hyper::http::Method::POST && req.uri().path() == "/v1/traces" {
+                let bytes = collect_incoming(req.into_body()).await;
+                if let Ok(request) = ExportTraceServiceRequest::decode(&bytes[..]) {
+                    for resource_spans in request.resource_spans {
+                        for scope_spans in resource_spans.scope_spans {
+                            for span in scope_spans.spans {
+                                let mut attributes = HashMap::new();
+                                for attr in span.attributes {
+                                    attributes.insert(
+                                        attr.key,
+                                        attr.value
+                                            .map(|v| any_value_to_string(&v))
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                spans
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(OtlpSpan {
+                                        name: span.name,
+                                        trace_id: hex::encode(&span.trace_id),
+                                        span_id: hex::encode(&span.span_id),
+                                        parent_span_id: hex::encode(&span.parent_span_id),
+                                        attributes,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<_, hyper::Error>(hyper::Response::new(Empty::<hyper::body::Bytes>::new()))
+        }
+    });
+    let receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Minimal orders service that records the traceparent it receives.
+    let orders_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test orders listener should bind");
+    let orders_addr = orders_listener.local_addr().expect("local addr");
+    let captured_traceparent = Arc::new(Mutex::new(None::<String>));
+    let captured_svc = captured_traceparent.clone();
+    let orders_service =
+        hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            let captured = captured_svc.clone();
+            async move {
+                *captured.lock().unwrap() = req
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = Full::new(hyper::body::Bytes::from_static(
+                    br#"{"status":"fulfilled"}"#,
+                ));
+                Ok::<_, hyper::Error>(
+                    hyper::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .expect("test response should build"),
+                )
+            }
+        });
+    let orders_receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match orders_listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = orders_service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    std::env::set_var("RENZU_OTLP_ENDPOINT", &endpoint);
+    std::env::set_var("RENZU_ORDERS_URL", format!("http://{orders_addr}"));
+    let telemetry = Telemetry::init("info").expect("telemetry should initialize");
+    let router = app_with_telemetry(telemetry.clone());
+
+    // The gateway must not forward this header verbatim: orders has to be
+    // parented to the gateway span, not to the client span.
+    let client_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let client_span_id = "b7ad6b7169203331";
+    let request = Request::builder()
+        .uri("/order/propagation-probe")
+        .method("GET")
+        .header(
+            "traceparent",
+            format!("00-{client_trace_id}-{client_span_id}-01"),
+        )
+        .body(axum::body::Body::empty())
+        .expect("test request should build");
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    telemetry.force_flush();
+
+    let received: Vec<OtlpSpan> = spans.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gateway_span = received
+        .iter()
+        .find(|span| {
+            span.name == "http.request"
+                && span.attributes.get("route") == Some(&"/order/propagation-probe".to_string())
+        })
+        .expect("expected gateway http.request span to be exported");
+    assert_eq!(gateway_span.trace_id, client_trace_id);
+    assert_eq!(gateway_span.parent_span_id, client_span_id);
+
+    let injected = captured_traceparent
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("orders should receive a traceparent header");
+    let parts: Vec<&str> = injected.split('-').collect();
+    assert_eq!(parts.len(), 4, "unexpected traceparent: {injected}");
+    assert_eq!(parts[0], "00");
+    assert_eq!(
+        parts[1], gateway_span.trace_id,
+        "trace ID must be preserved"
+    );
+    assert_eq!(
+        parts[2], gateway_span.span_id,
+        "orders must be parented to the gateway span"
+    );
+    assert_ne!(
+        parts[2], client_span_id,
+        "client span ID must not be forwarded"
+    );
+    assert_eq!(parts[3], "01");
+
+    drop(orders_receiver);
+    drop(receiver);
+    std::env::remove_var("RENZU_ORDERS_URL");
+    std::env::remove_var("RENZU_OTLP_ENDPOINT");
+    telemetry.shutdown();
+}
+
 #[tokio::test]
 async fn enable_db_latency_fault() {
     let _guard = telemetry_test_guard().await;
@@ -970,12 +1155,16 @@ async fn log_and_trace_share_trace_id() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
