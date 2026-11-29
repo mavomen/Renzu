@@ -75,7 +75,7 @@ Every implemented service:
 - Uses Tokio and Axum.
 - Exposes health and readiness endpoints.
 - Emits structured logs, traces, and metrics using `tracing` and OpenTelemetry-compatible export.
-- Forwards an inbound `traceparent` header on outbound calls. A global W3C propagator is not installed, so service spans are not guaranteed to share a trace ID.
+- Installs a W3C `TraceContextPropagator`, extracts inbound `traceparent`, and injects the active span context on outbound calls so service spans share one trace.
 - Never logs credentials or sensitive payloads.
 
 ### 3.2 Telemetry pipeline (**Implemented in MVP**)
@@ -140,7 +140,7 @@ The storage format and location are decided in M3. Telemetry availability and ex
 ## 4. Request and Telemetry Flow
 
 1. The load generator (or a manual request) sends an HTTP request to the entry service.
-2. The entry service starts a root span, then calls the downstream service and PostgreSQL. An inbound `traceparent` header is forwarded, but no global W3C propagator is installed, so the resulting service spans are not guaranteed to share one trace ID.
+2. The entry service extracts an inbound `traceparent` into its server span (or starts a root span when none is present), then injects that span's context into the downstream HTTP call. Both services emit spans with the same trace ID, with the orders span parented to the gateway span.
 3. Each service emits logs, spans, and metrics using OTLP to the Collector.
 4. The Collector batches telemetry and exports traces to Tempo, metrics to Prometheus, and logs to Loki.
 5. The developer inspects traces in Grafana Explore (Tempo), metrics and dashboards in Grafana, and logs through Loki in Grafana Explore.
@@ -151,9 +151,9 @@ Metrics reach Prometheus through the Collector's Prometheus exporter at `:9464` 
 
 ## 5. Cross-Signal Correlation
 
-- **Logs to traces:** OTLP log records carry the trace ID and span ID of the active span. Loki stores those fields in the log line, and Grafana provisions a derived field that links a matching log to the Tempo trace. Trace-to-log UI linking is not configured, and `scripts/e2e-log-trace-correlation.sh` verifies only the log-to-trace path.
+- **Logs to traces:** OTLP log records carry the trace ID and span ID of the active span. Loki stores those fields in the log line, and Grafana provisions a derived field that links a matching log to the Tempo trace. Trace-to-log UI linking is not configured; `scripts/e2e-log-trace-correlation.sh` verifies the log-to-trace path and the gateway-to-orders span topology.
 - **Metrics to traces:** Not implemented in the MVP. Do not claim exemplar or other metric-to-trace links.
-- **Run reports to telemetry:** Reports store best-effort Tempo and Grafana Explore links built from client-generated `traceparent` IDs. Because no global propagator is installed, a link may not resolve to a service span. Reports do not copy telemetry.
+- **Run reports to telemetry:** Reports store best-effort Tempo and Grafana Explore links built from client-generated `traceparent` IDs. The services extract and inject W3C Trace Context, so those IDs are shared by gateway and orders spans; links remain best-effort because they depend on export timing. Reports do not copy telemetry.
 
 Known correlation gaps must be documented next to the feature that has them.
 

@@ -321,6 +321,12 @@ impl Telemetry {
     /// OpenTelemetry log bridge layer are installed as the global tracing
     /// subscriber using `log_level`. Export failures are logged, never fatal.
     pub fn init(log_level: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        // Extract inbound and inject outbound W3C Trace Context so spans from
+        // both services join one trace when a request crosses the boundary.
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+
         let endpoint = std::env::var("RENZU_OTLP_ENDPOINT")
             .unwrap_or_else(|_| DEFAULT_OTLP_ENDPOINT.to_string());
 
