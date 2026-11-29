@@ -351,6 +351,10 @@ Values wrapped in `Redacted` render as `[REDACTED]`; values logged without it ar
 emitted as-is. Documented sensitive keys: `Authorization`, `Cookie`,
 `password`, `token`, `secret`, `api_key`.
 
+The gateway `Config` implements `Debug` manually so its `database_url` renders
+as `[REDACTED]` in the startup log, which is emitted after telemetry is
+installed and is therefore also exported as an OTLP log record.
+
 ### Known limitations
 
 - OTLP log records carry native `traceid` and `spanid` fields from the current

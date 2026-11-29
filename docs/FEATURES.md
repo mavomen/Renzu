@@ -182,6 +182,8 @@ Acceptance criteria:
 
 Dependencies: F-001 (log field conventions), F-004.
 
+Verification: `config::tests::debug_output_redacts_database_url` asserts that the gateway `Config` debug rendering hides the PostgreSQL URL. A disposable Compose stack confirmed the previous derived `Debug` output reached both stdout and Loki; after the fix, the startup log in both places carries `database_url: [REDACTED]`.
+
 ### F-006: Distributed Trace Instrumentation
 
 **Status:** `DONE`
