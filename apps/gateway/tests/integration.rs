@@ -1012,6 +1012,146 @@ async fn otel_collector_fault_toggle() {
     assert_eq!(value["enabled"], false);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn collector_down_fault_blocks_and_resumes_span_export() {
+    let _guard = telemetry_test_guard().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test receiver should bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let endpoint = format!("http://{addr}/v1/traces");
+
+    let spans: Arc<Mutex<Vec<OtlpSpan>>> = Arc::new(Mutex::new(Vec::new()));
+    let spans_svc = spans.clone();
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let spans = spans_svc.clone();
+        async move {
+            if req.method() == hyper::http::Method::POST && req.uri().path() == "/v1/traces" {
+                let bytes = collect_incoming(req.into_body()).await;
+                if let Ok(request) = ExportTraceServiceRequest::decode(&bytes[..]) {
+                    for resource_spans in request.resource_spans {
+                        for scope_spans in resource_spans.scope_spans {
+                            for span in scope_spans.spans {
+                                let mut attributes = HashMap::new();
+                                for attr in span.attributes {
+                                    attributes.insert(
+                                        attr.key,
+                                        attr.value
+                                            .map(|v| any_value_to_string(&v))
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                spans
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(OtlpSpan {
+                                        name: span.name,
+                                        trace_id: hex::encode(&span.trace_id),
+                                        span_id: hex::encode(&span.span_id),
+                                        parent_span_id: hex::encode(&span.parent_span_id),
+                                        attributes,
+                                    });
+                            }
+                        }
+                    }
+                }
+                Ok::<_, hyper::Error>(hyper::Response::new(Empty::<hyper::body::Bytes>::new()))
+            } else {
+                Ok::<_, hyper::Error>(
+                    hyper::Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Empty::<hyper::body::Bytes>::new())
+                        .unwrap(),
+                )
+            }
+        }
+    });
+
+    let receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    std::env::set_var("RENZU_OTLP_ENDPOINT", &endpoint);
+    let (router, telemetry) = test_app_with_telemetry();
+
+    async fn get_health(router: &Router) {
+        let request = Request::builder()
+            .uri("/health")
+            .method("GET")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+    }
+
+    async fn toggle_fault(router: &Router, method: hyper::http::Method) {
+        let request = Request::builder()
+            .uri("/faults/otel-collector")
+            .method(method)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // Baseline: a normal request produces an exported span.
+    get_health(&router).await;
+    telemetry.force_flush();
+    let baseline = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert!(baseline > 0, "baseline span should be exported");
+
+    // Fault active: requests still succeed, but no span reaches the receiver
+    // and the injected block is not counted as a genuine export outage.
+    toggle_fault(&router, hyper::http::Method::POST).await;
+    get_health(&router).await;
+    telemetry.force_flush();
+    let during = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert_eq!(
+        during, baseline,
+        "span export should be blocked while the fault is active"
+    );
+    assert_eq!(
+        telemetry.export_failures(),
+        0,
+        "deliberate fault must not count as an export outage"
+    );
+
+    // Recovery: clearing the fault restores span export.
+    toggle_fault(&router, hyper::http::Method::DELETE).await;
+    get_health(&router).await;
+    telemetry.force_flush();
+    let after = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert!(
+        after > during,
+        "span export should resume after the fault is cleared"
+    );
+
+    drop(receiver);
+    std::env::remove_var("RENZU_OTLP_ENDPOINT");
+    telemetry.shutdown();
+}
+
 #[tokio::test]
 async fn database_connection_fault_toggle() {
     let _guard = telemetry_test_guard().await;

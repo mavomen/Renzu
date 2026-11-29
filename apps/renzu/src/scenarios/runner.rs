@@ -31,13 +31,38 @@ pub fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
     // Enable the fault (if any), run, then always clean up.
     let enable_result = enable_fault(&client, scenario);
     let run_result = run_scenario_body(&client, scenario);
-    let _ = disable_fault(&client, scenario); // cleanup always runs
+    let disable_result = disable_fault(&client, scenario); // cleanup always runs
+
+    // The collector-down scenario must prove both the fault and its recovery;
+    // all other scenarios keep the existing best-effort cleanup semantics.
+    let recovery_result = if matches!(scenario.fault, FaultType::CollectorUnavailable) {
+        disable_result
+            .as_ref()
+            .map_err(|e| format!("collector-down cleanup failed: {e}"))
+            .and_then(|()| {
+                let state = collector_ready_state(&client)?;
+                if state.collector_down {
+                    Err("collector-down fault still active after cleanup".to_string())
+                } else if state.status != "ready" {
+                    Err(format!(
+                        "readiness did not recover after cleanup: status={}",
+                        state.status
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+    } else {
+        Ok(())
+    };
 
     let duration = start.elapsed();
 
-    match (enable_result, run_result) {
-        (Err(e), _) | (_, Err(e)) => Err(format!("scenario {name} failed: {e}")),
-        (Ok(()), Ok(())) => {
+    match (enable_result, run_result, recovery_result) {
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            Err(format!("scenario {name} failed: {e}"))
+        }
+        (Ok(()), Ok(()), Ok(())) => {
             // A controlled-error scenario is expected to return an error
             // from the gateway; that is not a runner failure.
             if matches!(scenario.fault, FaultType::ControlledError(_)) {
@@ -51,6 +76,39 @@ pub fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
             }
         }
     }
+}
+
+/// Collector-down state reported by the gateway's `/ready` endpoint.
+struct CollectorReadyState {
+    status: String,
+    collector_down: bool,
+}
+
+/// Read the collector-down fault flag and readiness status from `/ready`.
+fn collector_ready_state(client: &Client) -> Result<CollectorReadyState, String> {
+    let response = client
+        .get(format!("{GATEWAY_BASE_URL}/ready"))
+        .send()
+        .map_err(|e| format!("ready check failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("ready check returned {}", response.status()));
+    }
+    let body: serde_json::Value = response
+        .json()
+        .map_err(|e| format!("invalid /ready response: {e}"))?;
+    let status = body
+        .get("status")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "ready response missing status".to_string())?
+        .to_string();
+    let collector_down = body
+        .get("collector_down")
+        .and_then(|value| value.as_bool())
+        .ok_or_else(|| "ready response missing collector_down".to_string())?;
+    Ok(CollectorReadyState {
+        status,
+        collector_down,
+    })
 }
 
 /// Execute the scenario body: for fault scenarios, verify the gateway
@@ -109,8 +167,19 @@ fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), String>
             Ok(())
         }
         FaultType::CollectorUnavailable => {
-            // Telemetry collector unavailable: the application still responds.
-            // The gateway health check above already confirms the app is up.
+            // Telemetry export is blocked while the app still responds. The
+            // gateway must report both the active fault and degraded readiness;
+            // a no-op here would let a placebo scenario pass.
+            let state = collector_ready_state(client)?;
+            if !state.collector_down {
+                return Err("collector-down fault did not reach the gateway".to_string());
+            }
+            if state.status != "not ready" {
+                return Err(format!(
+                    "collector-down fault did not degrade readiness: status={}",
+                    state.status
+                ));
+            }
             Ok(())
         }
         FaultType::DatabaseConnectionFailure => {

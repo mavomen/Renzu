@@ -35,6 +35,7 @@ struct ReadyResponse {
     service: String,
     span_export_failures: u64,
     log_export_failures: u64,
+    collector_down: bool,
 }
 
 /// Shared fault-injection state. All faults are disabled by default.
@@ -43,7 +44,6 @@ pub struct FaultState {
     db_latency: Arc<Mutex<bool>>,
     downstream_timeout: Arc<Mutex<bool>>,
     controlled_error: Arc<Mutex<bool>>,
-    otel_collector: Arc<Mutex<bool>>,
     database_connection: Arc<Mutex<bool>>,
 }
 
@@ -70,14 +70,6 @@ impl FaultState {
 
     fn set_controlled_error(&self, enabled: bool) {
         *self.controlled_error.lock().unwrap() = enabled;
-    }
-
-    pub fn is_otel_collector_enabled(&self) -> bool {
-        *self.otel_collector.lock().unwrap()
-    }
-
-    pub fn set_otel_collector(&self, enabled: bool) {
-        *self.otel_collector.lock().unwrap() = enabled;
     }
 
     fn is_database_connection_enabled(&self) -> bool {
@@ -174,6 +166,7 @@ async fn ready(
             service: "gateway".to_string(),
             span_export_failures: telemetry.export_failures(),
             log_export_failures: telemetry.log_export_failures(),
+            collector_down: telemetry.collector_down(),
         }));
     }
 
@@ -185,6 +178,7 @@ async fn ready(
             service: "gateway".to_string(),
             span_export_failures: telemetry.export_failures(),
             log_export_failures: telemetry.log_export_failures(),
+            collector_down: telemetry.collector_down(),
         }));
     }
 
@@ -197,6 +191,7 @@ async fn ready(
         service: "gateway".to_string(),
         span_export_failures: telemetry.export_failures(),
         log_export_failures: telemetry.log_export_failures(),
+        collector_down: telemetry.collector_down(),
     }));
     if let Err(ref err) = response {
         span.record("error", tracing::field::display(err));
@@ -356,19 +351,20 @@ async fn disable_controlled_error(
     Json(serde_json::json!({ "fault": "controlled-error", "enabled": false }))
 }
 
-/// Enable otel collector fault.
+/// Enable otel collector fault. The telemetry handle owns the flag so both
+/// exporters and readiness observe the same state.
 async fn enable_otel_collector(
-    Extension(fault_state): Extension<Arc<FaultState>>,
+    Extension(telemetry): Extension<Telemetry>,
 ) -> Json<serde_json::Value> {
-    fault_state.set_otel_collector(true);
+    telemetry.set_collector_down(true);
     Json(serde_json::json!({ "fault": "otel-collector", "enabled": true }))
 }
 
 /// Disable otel collector fault.
 async fn disable_otel_collector(
-    Extension(fault_state): Extension<Arc<FaultState>>,
+    Extension(telemetry): Extension<Telemetry>,
 ) -> Json<serde_json::Value> {
-    fault_state.set_otel_collector(false);
+    telemetry.set_collector_down(false);
     Json(serde_json::json!({ "fault": "otel-collector", "enabled": false }))
 }
 
@@ -449,11 +445,13 @@ mod tests {
         assert_eq!(response.service, "gateway");
         assert_eq!(response.span_export_failures, 0);
         assert_eq!(response.log_export_failures, 2);
+        assert!(!response.collector_down);
 
         let value = serde_json::to_value(&response).expect("response should serialize");
         assert_eq!(value["status"], "not ready");
         assert_eq!(value["span_export_failures"], 0);
         assert_eq!(value["log_export_failures"], 2);
+        assert_eq!(value["collector_down"], false);
     }
 
     #[tokio::test]
@@ -470,10 +468,42 @@ mod tests {
         assert_eq!(response.status, "not ready");
         assert_eq!(response.span_export_failures, 3);
         assert_eq!(response.log_export_failures, 0);
+        assert!(!response.collector_down);
 
         let value = serde_json::to_value(&response).expect("response should serialize");
         assert_eq!(value["status"], "not ready");
         assert_eq!(value["span_export_failures"], 3);
         assert_eq!(value["log_export_failures"], 0);
+        assert_eq!(value["collector_down"], false);
+    }
+
+    #[tokio::test]
+    async fn ready_reports_collector_down_fault_and_recovery() {
+        let telemetry = Telemetry::with_counters(0, 0);
+        telemetry.set_collector_down(true);
+
+        let Json(during) = ready(
+            Extension(lazy_pool()),
+            Extension(Arc::new(FaultState::default())),
+            Extension(telemetry.clone()),
+        )
+        .await
+        .expect("ready should respond");
+        assert_eq!(during.status, "not ready");
+        assert!(during.collector_down);
+        assert_eq!(during.span_export_failures, 0);
+        assert_eq!(during.log_export_failures, 0);
+
+        telemetry.set_collector_down(false);
+        let Json(after) = ready(
+            Extension(lazy_pool()),
+            Extension(Arc::new(FaultState::default())),
+            Extension(telemetry),
+        )
+        .await
+        .expect("ready should respond");
+        assert!(!after.collector_down);
+        assert_eq!(after.span_export_failures, 0);
+        assert_eq!(after.log_export_failures, 0);
     }
 }

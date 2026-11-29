@@ -589,11 +589,14 @@ Scope:
 - Document the symptoms and investigation workflow for each scenario.
 
 Scenarios:
-- `otel-collector-down` (`CollectorUnavailable`): telemetry export is broken
-  while the application still responds. Symptom: requests succeed but no new
-  traces appear in the Collector/Tempo. Investigation: confirm `/health` is
-  healthy while trace export fails; the fault is structural (gateway flag),
-  not verified against actual OTLP behavior.
+- `otel-collector-down` (`CollectorUnavailable`): the gateway refuses to export
+  spans and logs at the OTLP exporter while the application keeps responding.
+  Symptom: requests succeed, no new traces or logs reach the Collector, and
+  `/ready` reports "not ready" with `collector_down: true`. Investigation:
+  confirm `/health` is healthy, inspect `/ready`, and check exporter warnings in
+  the gateway logs. The fault uses a dedicated flag rather than the cumulative
+  export-failure counters, so an injected outage stays distinguishable from a
+  genuine one and readiness recovers when the fault is cleared.
 - `db-connection-failure` (`DatabaseConnectionFailure`): database connectivity
   is broken and the gateway degrades. Symptom: `/health` still responds but
   `/ready` reports "not ready" and `/db/health` returns 500. Investigation:
@@ -606,6 +609,13 @@ Acceptance criteria:
 - Scenario cleanup is tested.
 
 Dependencies: F-016, F-018.
+
+Verification: a gateway integration test receives a baseline span from a local
+OTLP receiver, enables the fault through `POST /faults/otel-collector`, asserts
+no span reaches the receiver while requests still return 200 and the failure
+counters stay at zero, then clears the fault and asserts export resumes. Runner
+and CLI tests assert the scenario fails unless `/ready` degrades during the
+fault and returns to "ready" after cleanup.
 
 ---
 
