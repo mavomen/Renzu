@@ -1,7 +1,8 @@
 use axum::{
-    extract::Extension,
-    http::header::CONTENT_TYPE,
-    response::{Json, Result},
+    extract::{Extension, Request, State},
+    http::header::{AUTHORIZATION, CONTENT_TYPE},
+    middleware::{self, Next},
+    response::{Json, Response, Result},
     routing::{get, post},
     Router,
 };
@@ -81,42 +82,88 @@ impl FaultState {
     }
 }
 
+/// Whether the fault-control API was enabled at startup.
+#[derive(Clone, Copy)]
+pub struct FaultApiEnabled {
+    /// True when `/faults/*` routes were registered.
+    pub enabled: bool,
+}
+
+/// Require a bearer token on every fault-control request.
+async fn require_fault_token(
+    State(expected): State<String>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let authorized = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("Bearer {expected}"));
+    if !authorized {
+        tracing::warn!(route = %request.uri().path(), "fault API request rejected");
+        return Err(AppError::Unauthorized(
+            "missing or invalid bearer token".to_string(),
+        ));
+    }
+    Ok(next.run(request).await)
+}
+
 pub fn app(
     pool: Arc<db::DbPool>,
     orders_client: reqwest::Client,
     fault_state: Arc<FaultState>,
     telemetry: Telemetry,
+    fault_api_token: Option<String>,
 ) -> Router {
-    Router::new()
+    let fault_api_enabled = fault_api_token.is_some();
+    let router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/", get(root))
         .route("/db/health", get(db_health))
-        .route("/order/:id", get(order_forward))
-        .route(
-            "/faults/database-latency",
-            post(enable_db_latency).delete(disable_db_latency),
-        )
-        .route(
-            "/faults/downstream-timeout",
-            post(enable_downstream_timeout).delete(disable_downstream_timeout),
-        )
-        .route(
-            "/faults/controlled-error",
-            post(enable_controlled_error).delete(disable_controlled_error),
-        )
-        .route(
-            "/faults/otel-collector",
-            post(enable_otel_collector).delete(disable_otel_collector),
-        )
-        .route(
-            "/faults/database-connection",
-            post(enable_database_connection).delete(disable_database_connection),
-        )
+        .route("/order/:id", get(order_forward));
+
+    // Fault controls are opt-in. Without a configured token the routes are
+    // never registered, so callers receive 404 rather than an open API.
+    let router = match fault_api_token {
+        Some(token) => router.merge(
+            Router::new()
+                .route(
+                    "/faults/database-latency",
+                    post(enable_db_latency).delete(disable_db_latency),
+                )
+                .route(
+                    "/faults/downstream-timeout",
+                    post(enable_downstream_timeout).delete(disable_downstream_timeout),
+                )
+                .route(
+                    "/faults/controlled-error",
+                    post(enable_controlled_error).delete(disable_controlled_error),
+                )
+                .route(
+                    "/faults/otel-collector",
+                    post(enable_otel_collector).delete(disable_otel_collector),
+                )
+                .route(
+                    "/faults/database-connection",
+                    post(enable_database_connection).delete(disable_database_connection),
+                )
+                // `route_layer` applies only after a fault route matches, so
+                // unrelated unknown paths still return 404 unchanged.
+                .route_layer(middleware::from_fn_with_state(token, require_fault_token)),
+        ),
+        None => router,
+    };
+
+    router
         .layer(Extension(pool))
         .layer(Extension(orders_client))
         .layer(Extension(fault_state))
         .layer(Extension(telemetry))
+        .layer(Extension(FaultApiEnabled {
+            enabled: fault_api_enabled,
+        }))
         .layer(
             tower_http::trace::TraceLayer::new_for_http().make_span_with(
                 |req: &axum::http::Request<_>| {
@@ -199,11 +246,22 @@ async fn ready(
     response
 }
 
-async fn root() -> Json<serde_json::Value> {
+async fn root(Extension(fault_api_enabled): Extension<FaultApiEnabled>) -> Json<serde_json::Value> {
+    let mut endpoints = vec!["/", "/health", "/ready", "/db/health", "/order/:id"];
+    if fault_api_enabled.enabled {
+        endpoints.extend([
+            "/faults/database-latency",
+            "/faults/downstream-timeout",
+            "/faults/controlled-error",
+            "/faults/otel-collector",
+            "/faults/database-connection",
+        ]);
+    }
     Json(json!({
         "service": "gateway",
         "version": env!("CARGO_PKG_VERSION"),
-        "endpoints": ["/", "/health", "/ready", "/db/health", "/order/:id", "/faults/database-latency", "/faults/downstream-timeout", "/faults/controlled-error", "/faults/otel-collector", "/faults/database-connection"],
+        "fault_api_enabled": fault_api_enabled.enabled,
+        "endpoints": endpoints,
     }))
 }
 
@@ -407,8 +465,14 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("orders client build failed: {e}")))?;
 
     let fault_state = Arc::new(FaultState::default());
-    let app =
-        app(pool.clone(), orders_client, fault_state, telemetry).layer(MetricsLayer::new(metrics));
+    let app = app(
+        pool.clone(),
+        orders_client,
+        fault_state,
+        telemetry,
+        config.fault_api_token,
+    )
+    .layer(MetricsLayer::new(metrics));
     info!(address = %addr, "gateway listening");
     let result = axum::serve(listener, app).await;
     let _ = metrics_handle.shutdown();

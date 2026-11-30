@@ -115,7 +115,7 @@ Scenarios are declarative, validated configuration. They are never executed as s
 Implemented approach:
 
 - Faults (database latency, error rate, downstream timeout, telemetry export blocking) are enabled by application-level configuration, such as a control endpoint or configuration reload on the target service, rather than by manipulating the host.
-- Control endpoints are disabled by default, enabled only through explicit configuration, and bound to `127.0.0.1`. Their parameters are bounded and validated.
+- Control endpoints are disabled by default. Setting `RENZU_FAULT_API_TOKEN` on the gateway registers `/faults/*` routes and makes the token mandatory as a bearer credential on every fault request. The Compose published port is bound to `127.0.0.1`; the container itself binds `0.0.0.0` so Compose networking works. Their parameters are bounded and validated.
 - Each fault has explicit enable and disable operations.
 - Cleanup is verified, not assumed. A failed cleanup is reported as a failure.
 - Faults affect only project-owned containers.

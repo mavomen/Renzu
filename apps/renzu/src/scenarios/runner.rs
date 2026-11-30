@@ -7,10 +7,49 @@
 
 use crate::scenarios::{default_registry, FaultType, Scenario, ScenarioResult};
 use reqwest::blocking::Client;
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use std::time::{Duration, Instant};
 
 /// Base URL of the gateway fault-control API.
 const GATEWAY_BASE_URL: &str = "http://127.0.0.1:8080";
+/// Environment variable supplying the gateway's fault API bearer token.
+const FAULT_TOKEN_ENV: &str = "RENZU_FAULT_API_TOKEN";
+
+/// Read the locally configured fault API token.
+fn fault_token() -> Result<String, String> {
+    std::env::var(FAULT_TOKEN_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("{FAULT_TOKEN_ENV} is not set; fault API requests require a bearer token")
+        })
+}
+
+/// Build a bearer header from an explicit token.
+fn authorization_value(token: &str) -> Result<HeaderValue, String> {
+    let value = format!("Bearer {token}");
+    HeaderValue::from_str(&value).map_err(|e| format!("invalid {FAULT_TOKEN_ENV}: {e}"))
+}
+
+/// Build the bearer header used for every fault-control request.
+fn fault_authorization() -> Result<HeaderValue, String> {
+    let token = fault_token()?;
+    authorization_value(&token)
+}
+
+/// Turn a failed fault-control response into an actionable error.
+fn fault_status_error(action: &str, path: &str, status: reqwest::StatusCode) -> String {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => format!(
+            "failed to {action} fault at {path}: 401 Unauthorized; set {FAULT_TOKEN_ENV} to the gateway's fault API token"
+        ),
+        reqwest::StatusCode::NOT_FOUND => format!(
+            "failed to {action} fault at {path}: 404 Not Found; the gateway fault API is disabled"
+        ),
+        _ => format!("failed to {action} fault at {path}: {status}"),
+    }
+}
 
 /// Run a named scenario against the local environment.
 ///
@@ -216,14 +255,16 @@ pub(crate) fn enable_fault(client: &Client, scenario: &Scenario) -> Result<(), S
             let body = format!(r#"{{"message":"{}"}}"#, msg);
             let response = client
                 .post(format!("{GATEWAY_BASE_URL}/faults/controlled-error"))
+                .header(AUTHORIZATION, fault_authorization()?)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .send()
                 .map_err(|e| format!("failed to enable controlled-error fault: {e}"))?;
             if !response.status().is_success() {
-                return Err(format!(
-                    "failed to enable controlled-error fault: {}",
-                    response.status()
+                return Err(fault_status_error(
+                    "enable",
+                    "/faults/controlled-error",
+                    response.status(),
                 ));
             }
             Ok(())
@@ -280,13 +321,11 @@ pub(crate) fn disable_fault(client: &Client, scenario: &Scenario) -> Result<(), 
 fn post_fault(client: &Client, path: &str) -> Result<(), String> {
     let response = client
         .post(format!("{GATEWAY_BASE_URL}{path}"))
+        .header(AUTHORIZATION, fault_authorization()?)
         .send()
         .map_err(|e| format!("failed to enable fault at {path}: {e}"))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "failed to enable fault at {path}: {}",
-            response.status()
-        ));
+        return Err(fault_status_error("enable", path, response.status()));
     }
     Ok(())
 }
@@ -295,13 +334,11 @@ fn post_fault(client: &Client, path: &str) -> Result<(), String> {
 fn delete_fault(client: &Client, path: &str) -> Result<(), String> {
     let response = client
         .delete(format!("{GATEWAY_BASE_URL}{path}"))
+        .header(AUTHORIZATION, fault_authorization()?)
         .send()
         .map_err(|e| format!("failed to disable fault at {path}: {e}"))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "failed to disable fault at {path}: {}",
-            response.status()
-        ));
+        return Err(fault_status_error("disable", path, response.status()));
     }
     Ok(())
 }
@@ -319,6 +356,60 @@ impl FaultType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TOKEN_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn fault_authorization_reads_configured_token() {
+        let _guard = TOKEN_ENV_LOCK.lock().unwrap();
+        let previous = std::env::var(FAULT_TOKEN_ENV).ok();
+        std::env::set_var(FAULT_TOKEN_ENV, "local-token");
+        let header = fault_authorization().expect("token should produce a header");
+        assert_eq!(header.to_str().unwrap(), "Bearer local-token");
+        match previous {
+            Some(value) => std::env::set_var(FAULT_TOKEN_ENV, value),
+            None => std::env::remove_var(FAULT_TOKEN_ENV),
+        }
+    }
+
+    #[test]
+    fn fault_authorization_reports_missing_or_blank_token() {
+        let _guard = TOKEN_ENV_LOCK.lock().unwrap();
+        let previous = std::env::var(FAULT_TOKEN_ENV).ok();
+        std::env::remove_var(FAULT_TOKEN_ENV);
+        let error = fault_authorization().expect_err("missing token should fail");
+        assert!(error.contains(FAULT_TOKEN_ENV), "unexpected error: {error}");
+        std::env::set_var(FAULT_TOKEN_ENV, "   ");
+        let error = fault_authorization().expect_err("blank token should fail");
+        assert!(error.contains(FAULT_TOKEN_ENV), "unexpected error: {error}");
+        match previous {
+            Some(value) => std::env::set_var(FAULT_TOKEN_ENV, value),
+            None => std::env::remove_var(FAULT_TOKEN_ENV),
+        }
+    }
+
+    #[test]
+    fn authorization_value_rejects_invalid_header_characters() {
+        let error = authorization_value("bad\nvalue").expect_err("newline should be rejected");
+        assert!(error.contains(FAULT_TOKEN_ENV), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn fault_status_error_explains_auth_and_gating_failures() {
+        let unauthorized = fault_status_error(
+            "enable",
+            "/faults/database-latency",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        assert!(unauthorized.contains(FAULT_TOKEN_ENV));
+        let not_found = fault_status_error(
+            "enable",
+            "/faults/database-latency",
+            reqwest::StatusCode::NOT_FOUND,
+        );
+        assert!(not_found.contains("fault API is disabled"));
+    }
 
     #[test]
     fn run_scenario_attempts_cleanup_without_panicking_when_body_fails() {

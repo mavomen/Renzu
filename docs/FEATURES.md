@@ -424,13 +424,20 @@ Scope:
 Acceptance criteria:
 - Scenarios have explicit configuration and expected outcomes.
 - Faults can be enabled and disabled safely.
-- Fault control endpoints are disabled by default and bound to `127.0.0.1`.
+- Fault control endpoints are disabled by default unless `RENZU_FAULT_API_TOKEN`
+  is set; the Compose published port is bound to `127.0.0.1` and enabled fault
+  requests require the matching bearer token.
 - Each scenario produces inspectable telemetry.
 - Cleanup restores the expected baseline state.
 - Scenarios do not execute arbitrary untrusted shell commands.
 - `scenario list` and `scenario run` have tests for success and failure paths.
 
 Dependencies: F-008, F-010, F-011, F-012, F-014.
+
+Verification: gateway integration tests assert that `/faults/*` routes return
+404 when the token is unset, 401 when the bearer token is missing or wrong, and
+200 with the configured token. CLI tests assert that a fault scenario fails with
+token guidance when `RENZU_FAULT_API_TOKEN` is unset.
 
 ### F-017: Load Generation and Measurement
 
@@ -611,11 +618,12 @@ Acceptance criteria:
 Dependencies: F-016, F-018.
 
 Verification: a gateway integration test receives a baseline span from a local
-OTLP receiver, enables the fault through `POST /faults/otel-collector`, asserts
-no span reaches the receiver while requests still return 200 and the failure
-counters stay at zero, then clears the fault and asserts export resumes. Runner
-and CLI tests assert the scenario fails unless `/ready` degrades during the
-fault and returns to "ready" after cleanup.
+OTLP receiver, enables the fault through an authenticated
+`POST /faults/otel-collector`, asserts no span reaches the receiver while
+requests still return 200 and the failure counters stay at zero, then clears the
+fault and asserts export resumes. Runner and CLI tests assert the scenario fails
+unless `/ready` degrades during the fault and returns to "ready" after cleanup.
+CLI fault requests require `RENZU_FAULT_API_TOKEN`.
 
 ---
 
