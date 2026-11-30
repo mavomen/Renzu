@@ -215,6 +215,7 @@ services:
       - RENZU_ORDERS_URL=http://orders:8081
       - RENZU_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
       - RENZU_OTLP_METRICS_ENDPOINT=http://otel-collector:4318/v1/metrics
+      - RENZU_FAULT_API_TOKEN=${RENZU_FAULT_API_TOKEN:-local-fault-token}
     deploy:
       resources:
         limits:

@@ -99,9 +99,11 @@ task marked [BLOCKED] until its dependency is resolved.
   expiry, and an audit log of toggles. Auto-expiry is the dead-man's switch that
   stops a crashed runner leaving a fault active.
   Files: apps/gateway/src/server.rs, apps/renzu/src/scenarios/runner.rs.
-  Status: NOT IMPLEMENTED — server.rs:100-118 fault endpoints have NO bearer auth,
-  NO per-fault TTL, NO audit log. Plain POST/DELETE to /faults/*. cc944e2
-  attribution removed (cc944e2 does not touch server.rs or runner.rs).
+  Status: PARTIAL — fault routes are opt-in via `RENZU_FAULT_API_TOKEN` and require
+  the matching bearer token. Per-fault TTL auto-expiry and audit logging remain
+  open. Verified locally with 404/401/200 checks, scenario and load-test runs,
+  and CLI token guidance. cc944e2 attribution removed (cc944e2 does not touch
+  server.rs or runner.rs).
 
 - [ ] **H-03: Grafana annotations for experiment windows.**
   Have `renzu scenario run` call the Grafana annotations API at fault start and
@@ -521,6 +523,163 @@ task marked [BLOCKED] until its dependency is resolved.
   Status: NOT IMPLEMENTED — no tests/e2e/ exists; ci.yml e2e job requires Docker
   and depends on unresolved otel-collector/jaeger dependency; no E2E suite.
   cc944e2 attribution removed (cc944e2 does not touch ci.yml).
+
+## Re-baseline review findings (2026-11-27) [PROPOSED]
+
+Scope: read-only review of `develop` at `8c4ed6dab6d055e15c3ddc1610ba42d13cf63ba7`.
+No runtime commands were run for this review; no RV item is runtime verified.
+Nothing here changes feature statuses in `docs/FEATURES.md`. The maintainer decides
+which item becomes the next task and should accept this block as the new baseline
+before RV IDs are cited in commits, PRs, or task proposals. Review date:
+2026-11-27; SHA: `8c4ed6dab6d055e15c3ddc1610ba42d13cf63ba7`. The maintainer later
+approved committing this backlog file.
+
+### Confirmed functional and security gaps
+
+- [ ] **RV-01: Connected gateway → orders trace is not delivered.**
+  Status: CONFIRMED BY CODE INSPECTION, P0. Claimed by PRD FR-02 and F-012 acceptance criteria.
+  Evidence: no global `TraceContextPropagator`, no `OpenTelemetrySpanExt`, no
+  `set_parent`, and no extract/inject path in `apps/`. Gateway only copies an
+  inbound `traceparent` at `apps/gateway/src/server.rs:251-255`; the load generator
+  generates client-side trace IDs in `apps/renzu/src/loadgen.rs`; orders never
+  extracts them into its server span. Existing E2E scripts, as read, do not assert
+  two-service topology and would not fail on this gap. Any fix must add a new
+  assertion that fetches one Tempo trace by ID and verifies spans from both
+  services with orders parented to the gateway span.
+
+- [x] **RV-02: Fault API is always registered and unauthenticated.**
+  Status: RESOLVED — gating and bearer auth implemented on
+  `feat/gateway-fault-api-auth` and merged to `develop`. Claimed by PRD FR-05 and
+  `docs/ARCHITECTURE.md` §3.5. Original evidence: `/faults/*` routes were always
+  registered; there was no bearer auth, TTL, or audit log; CLI called them
+  directly. Host publication is loopback-only in `compose.yaml`, but containers
+  bind `RENZU_HOST=0.0.0.0`, so other containers on the Compose network could
+  toggle faults. Resolution: `RENZU_FAULT_API_TOKEN` unset or blank means the
+  routes are absent and requests receive 404; a configured token is required as a
+  bearer credential, so missing or wrong tokens receive 401 with
+  `WWW-Authenticate: Bearer` and the matching token receives 200. Verified
+  locally with gateway integration tests, CLI tests, live Compose checks, and
+  scenario/load-test runs. Per-fault TTL and audit logging remain follow-up work
+  under H-02/V-08.
+
+- [ ] **RV-03: `otel-collector-down` scenario is a placebo.**
+  Status: CONFIRMED BY CODE INSPECTION for the flag and runner; incident-journey
+  usage CONFIRMED BY SCRIPT INSPECTION. Claimed by F-023 and by CLI scenario description.
+  Evidence: gateway sets `otel_collector` at
+  `apps/gateway/src/server.rs:346-357`, but `is_otel_collector_enabled` has no
+  call sites. Runner verification for `CollectorUnavailable` is a no-op at
+  `apps/renzu/src/scenarios/runner.rs:111-115`. No exporter, middleware, or
+  readiness path consumes the flag. `scripts/e2e-incident-journey.sh` does not use
+  this scenario, so the incident proof is not currently contaminated by it.
+
+- [ ] **RV-04: Gateway logs DB URL from `Config` Debug.**
+  Status: CONFIRMED BY CODE INSPECTION for the `Debug` derive, startup log call,
+  code ordering, and Compose URL; unverified: whether the log bridge captures
+  this field and whether Loki receives it. Claimed by PRD NFR-04.
+  Evidence: `apps/gateway/src/config.rs` derives `Debug` on `Config`, which
+  contains `database_url`; `apps/gateway/src/main.rs:16` logs `config = ?config`;
+  code order is `Telemetry::init` then the config log; the OTLP log bridge is
+  installed in `apps/gateway/src/telemetry.rs:383-396`. Compose supplies
+  `postgres://renzu:renzu@postgres:5432/renzu`. Orders config checked by code
+  inspection: no credentials found; it contains only host, port, and log level.
+  Impact is low because these are documented local defaults; the finding is a
+  pattern violation of NFR-04, not a high-severity leak. The fix is small: manual
+  `Debug` impl or redacting wrapper. Runner-up task after RV-01.
+
+### Documentation and status conflicts needing maintainer decision
+
+- [ ] **RV-05: F-024 status conflict.**
+  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
+  `docs/FEATURES.md` marks F-024 `DONE`; TODO L-04 marks it `[DEFERRED]`; README
+  says no profiler; dependency F-019 is `IN_PROGRESS`. Needs maintainer ruling.
+
+- [ ] **RV-06: F-026 status conflict.**
+  Status: CONFIRMED BY DOC/CODE INSPECTION; maintainer decision required.
+  `docs/FEATURES.md` marks F-026 `DONE`, but telemetry on/off comparison,
+  sampling/batching evaluation, and service-side overhead are explicitly future
+  work in code/docs. TODO P-04 marks it `PARTIAL`.
+
+- [ ] **RV-07: F-021/F-022 status conflict.**
+  Status: CONFIRMED BY DOC/CODE INSPECTION; maintainer decision required.
+  CLI SLIs/SLOs exist and are unit-tested from saved reports, but no Prometheus
+  recording rules, SLO definition files, or burn-rate alerts exist. TODO P-02/P-03
+  mark them `PARTIAL`; FEATURES marks them `DONE`.
+
+- [ ] **RV-08: F-003/F-008 and TODO V-04 conflict.**
+  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
+  TODO V-04 demotes F-003/F-008 to `IN_PROGRESS`, while FEATURES marks them
+  `DONE` and later TODO Phase 1 records green E2E proofs. V-04 appears stale.
+
+- [ ] **RV-09: ARCHITECTURE stale sections.**
+  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
+  `docs/ARCHITECTURE.md` §10 still says no claim has been verified and the Packt
+  repo has not been inspected. §9 still lists several decisions as `TBD` despite
+  ADRs and implemented choices. §3.5 fault endpoint claim contradicts code.
+
+- [ ] **RV-10: TODO housekeeping is stale.**
+  Status: CONFIRMED BY DOC INSPECTION; maintainer-only cleanup.
+  V-01, V-10, L-05, L-06, V-09, and ADR numbering contain claims contradicted by
+  current repo state. Maintainer-only cleanup; do not touch without instruction.
+
+### Evidence-quality notes
+
+- [ ] **RV-11: E2E assertions are narrower than some claims.**
+  Status: CONFIRMED BY SCRIPT INSPECTION; not runtime verified.
+  Trace visualization submits a synthetic trace directly to Tempo and asserts any
+  timed span. Log/trace correlation is stronger but proves one traced request,
+  not two-service topology. Metrics/report checks a positive counter and schema
+  v1 report; it does not assert references resolve. Incident journey asserts p95
+  delta, compare output, cleanup, and any trace in the time window. None of the
+  four scripts, as read, asserts two-service topology, so none would fail on an
+  FR-02 gap.
+
+- [ ] **RV-12: No graceful shutdown.**
+  Status: CONFIRMED BY CODE INSPECTION, medium. Claimed by PRD NFR-02 and TODO H-06.
+  Services use `axum::serve` without `with_graceful_shutdown`; no SIGTERM handling;
+  telemetry shutdown happens only after serve returns.
+
+- [ ] **RV-13: Container toolchain differs from repo/CI pin.**
+  Status: CONFIRMED BY CODE INSPECTION; runtime build unverified.
+  `rust-toolchain.toml` and CI use `1.97.0`; gateway/orders Dockerfiles use
+  `rust:1.82-slim`. No edition-2024 crate was found; workspace crates are edition
+  2021 and `Cargo.lock` is v4, so no proven build break. If the recorded green CI
+  E2E claim is accurate (TODO's claim, unchecked against `gh run list`), the 1.82
+  build succeeded on a fresh runner at some point.
+  However, CI `cargo test` tests the 1.97 workspace binary, not the shipped 1.82
+  container. CI results are therefore not evidence about the shipped container,
+  and E2E evidence for the container is weaker. Needs `docker compose build`
+  verification.
+
+- [ ] **RV-14: Readiness scope is narrower than some wording implies.**
+  Status: CONFIRMED BY CODE INSPECTION; no document found claiming gateway
+  readiness checks orders, so this is an observation rather than a confirmed
+  requirement gap.
+  Gateway `/ready` checks PostgreSQL and telemetry export failures, but does not
+  check orders. Orders `/ready` checks telemetry only and has no DB dependency.
+  The collector-down flag does not affect readiness because it is never read.
+
+- [ ] **RV-15 [PROPOSED] [P1/P2]: H-01/H-05/H-07/H-08/H-10/P-01/P-05/P-07/P-08 items should not drive MVP tasks.**
+  Status: CONFIRMED BY DOC INSPECTION; proposed only, not a PRD MVP gap or an
+  actionable task without explicit maintainer approval.
+  Async/loadgen hardening is TODO H-01; backpressure and self-observability are
+  TODO H-07/H-08; Prometheus/Grafana deepening and Loki resilience/redaction are
+  TODO P-05/P-07. Release engineering is H-10, multi-environment support is P-01,
+  and supply-chain scanning is H-05/P-08. Graceful shutdown is TODO H-06 and is
+  separately tracked in RV-12 because PRD NFR-02 also claims it, so it is not
+  treated here as purely proposed.
+
+### Verification before closing any RV item
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `gh run list` for latest `develop` CI and nightly incident journey
+- `docker compose build` to settle RV-13
+- `docker compose ps` / `ss -ltn` to confirm host port bindings
+- With `RENZU_FAULT_API_TOKEN` unset, `curl -X POST http://127.0.0.1:8080/faults/database-latency` returns 404; with the token set, missing or wrong bearer tokens return 401 and `Authorization: Bearer <token>` returns 200. Use a matching `DELETE` to restore state. These are the only checks that mutate running state; run them only against a disposable local stack
+- `docker logs renzu-gateway | grep 'renzu:renzu'` plus a Loki query to settle RV-04 runtime scope
+- Run `otel-collector-down` while watching Tempo and exporter counters to confirm RV-03 empirically
+- Send one gateway request, fetch the Tempo trace by ID, and assert both services plus parent/child topology for RV-01
 
 ## Proposed Phase 3: Platform direction (awaiting approval)
 

@@ -8,6 +8,7 @@ set -euo pipefail
 # these defaults keep the script standalone-friendly on loopback.
 export GF_SECURITY_ADMIN_USER="${GF_SECURITY_ADMIN_USER:-admin}"
 export GF_SECURITY_ADMIN_PASSWORD="${GF_SECURITY_ADMIN_PASSWORD:-admin}"
+export RENZU_FAULT_API_TOKEN="${RENZU_FAULT_API_TOKEN:-local-fault-token}"
 COMPOSE_FILES=(-f compose.yaml -f compose.local.yaml)
 if [[ -n "${RENZU_COMPOSE_OVERRIDE:-}" ]]; then
     COMPOSE_FILES+=(-f "$RENZU_COMPOSE_OVERRIDE")

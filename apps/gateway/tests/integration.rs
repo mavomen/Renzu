@@ -1,5 +1,5 @@
 use axum::{
-    http::{Request, StatusCode},
+    http::{header::WWW_AUTHENTICATE, Request, StatusCode},
     Router,
 };
 
@@ -23,6 +23,12 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 static TELEMETRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SHARED_TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
+
+const FAULT_API_TOKEN: &str = "test-fault-token";
+
+fn bearer_header() -> String {
+    format!("Bearer {FAULT_API_TOKEN}")
+}
 
 /// Serialize tests that mutate telemetry environment variables or install
 /// tracing subscribers; both are process-global.
@@ -280,6 +286,7 @@ async fn error_span_exported_to_otlp_receiver() {
     let fault_request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             r#"{"message":"simulated gateway error"}"#,
@@ -397,7 +404,13 @@ async fn ready_endpoint_returns_ready() {
         .expect("client");
     let fault_state = Arc::new(gateway::server::FaultState::default());
     let telemetry = gateway::telemetry::Telemetry::init("info").expect("telemetry init");
-    let router = gateway::server::app(pool, orders_client, fault_state, telemetry);
+    let router = gateway::server::app(
+        pool,
+        orders_client,
+        fault_state,
+        telemetry,
+        Some(FAULT_API_TOKEN.to_string()),
+    );
     let request = Request::builder()
         .uri("/ready")
         .method("GET")
@@ -460,19 +473,8 @@ async fn unknown_route_returns_not_found() {
 /// Uses `connect_lazy` so no real database connection is established;
 /// database-dependent endpoints will return "not ready" gracefully.
 fn test_app_with_telemetry() -> (Router, Telemetry) {
-    let pool = Arc::new(
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy("postgres://renzu:renzu@127.0.0.1:5432/renzu")
-            .expect("test database pool should be created"),
-    );
-    let orders_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(1))
-        .build()
-        .expect("orders client should be created");
-    let fault_state = Arc::new(gateway::server::FaultState::default());
     let telemetry = gateway::telemetry::Telemetry::init("info").expect("telemetry init");
-    let router = gateway::server::app(pool, orders_client, fault_state, telemetry.clone());
+    let router = app_with_telemetry(telemetry.clone());
     (router, telemetry)
 }
 
@@ -490,18 +492,63 @@ fn test_app() -> Router {
 /// Build a router using a caller-owned telemetry handle so the provider stays
 /// alive for the duration of a telemetry assertion.
 fn app_with_telemetry(telemetry: Telemetry) -> Router {
-    let pool = Arc::new(
+    let pool = test_pool();
+    let orders_client = test_orders_client();
+    router_with_fault_token(
+        pool,
+        orders_client,
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry,
+        Some(FAULT_API_TOKEN),
+    )
+}
+
+/// Build a router with the fault API disabled, matching the service default.
+fn test_app_without_fault_api() -> Router {
+    let telemetry = SHARED_TELEMETRY
+        .get_or_init(|| Telemetry::init("info").expect("telemetry init"))
+        .clone();
+    let pool = test_pool();
+    let orders_client = test_orders_client();
+    router_with_fault_token(
+        pool,
+        orders_client,
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry,
+        None,
+    )
+}
+
+fn test_pool() -> Arc<sqlx::PgPool> {
+    Arc::new(
         PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy("postgres://renzu:renzu@127.0.0.1:5432/renzu")
             .expect("test database pool should be created"),
-    );
-    let orders_client = reqwest::Client::builder()
+    )
+}
+
+fn test_orders_client() -> reqwest::Client {
+    reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(1))
         .build()
-        .expect("orders client should be created");
-    let fault_state = Arc::new(gateway::server::FaultState::default());
-    gateway::server::app(pool, orders_client, fault_state, telemetry)
+        .expect("orders client should be created")
+}
+
+fn router_with_fault_token(
+    pool: Arc<sqlx::PgPool>,
+    orders_client: reqwest::Client,
+    fault_state: Arc<gateway::server::FaultState>,
+    telemetry: Telemetry,
+    token: Option<&str>,
+) -> Router {
+    gateway::server::app(
+        pool,
+        orders_client,
+        fault_state,
+        telemetry,
+        token.map(str::to_string),
+    )
 }
 
 /// Collect an axum response body into bytes.
@@ -836,6 +883,7 @@ async fn enable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
 
@@ -859,6 +907,7 @@ async fn disable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let _ = router
@@ -871,6 +920,7 @@ async fn disable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -892,6 +942,7 @@ async fn enable_controlled_error_fault() {
     let request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(r#"{"message":"test error"}"#))
         .unwrap();
@@ -917,6 +968,7 @@ async fn controlled_error_returns_error_from_order() {
     let request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             r#"{"message":"simulated gateway error"}"#,
@@ -950,6 +1002,7 @@ async fn downstream_timeout_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/downstream-timeout")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -963,6 +1016,7 @@ async fn downstream_timeout_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/downstream-timeout")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -980,6 +1034,7 @@ async fn otel_collector_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/otel-collector")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -998,6 +1053,7 @@ async fn otel_collector_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/otel-collector")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -1105,6 +1161,7 @@ async fn collector_down_fault_blocks_and_resumes_span_export() {
         let request = Request::builder()
             .uri("/faults/otel-collector")
             .method(method)
+            .header("authorization", bearer_header())
             .body(axum::body::Body::empty())
             .unwrap();
         let response = router
@@ -1160,6 +1217,7 @@ async fn database_connection_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/database-connection")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -1207,6 +1265,7 @@ async fn database_connection_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/database-connection")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -1239,6 +1298,7 @@ async fn root_endpoint_lists_new_fault_endpoints() {
 
     let bytes = collect_body(response).await;
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["fault_api_enabled"], true);
     let endpoints = value["endpoints"]
         .as_array()
         .expect("endpoints should be an array");
@@ -1254,6 +1314,100 @@ async fn root_endpoint_lists_new_fault_endpoints() {
         endpoint_names.contains(&"/faults/database-connection".to_string()),
         "endpoints missing /faults/database-connection: {endpoint_names:?}"
     );
+}
+
+#[tokio::test]
+async fn fault_routes_absent_when_fault_api_disabled() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app_without_fault_api();
+    let request = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn root_reports_fault_api_disabled() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app_without_fault_api();
+    let request = Request::builder()
+        .uri("/")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bytes = collect_body(response).await;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["fault_api_enabled"], false);
+    let endpoints = value["endpoints"]
+        .as_array()
+        .expect("endpoints should be an array");
+    let endpoint_names: Vec<&str> = endpoints
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !endpoint_names.contains(&"/faults/database-latency"),
+        "disabled fault API was advertised: {endpoint_names:?}"
+    );
+}
+
+#[tokio::test]
+async fn fault_routes_require_bearer_token() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app();
+
+    let missing = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(missing)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+
+    let wrong = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", "Bearer wrong-token")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(wrong)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .oneshot(authorized)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread")]

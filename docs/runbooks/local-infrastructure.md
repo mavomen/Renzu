@@ -43,6 +43,18 @@ The example values are `admin` / `admin`, documented as local-only. `.env` is
 ignored by Git. Outside the local lab, provide different values through the
 environment or a secret manager.
 
+### Fault-control API token
+
+The gateway registers `/faults/*` only when `RENZU_FAULT_API_TOKEN` is set to a
+non-blank value. Unset or blank means the routes are absent and requests receive
+404. Compose supplies the documented local-only value `local-fault-token` so the
+scenario scripts work; the host-side `renzu` CLI and E2E scripts export the same
+value. Enabled fault requests must carry `Authorization: Bearer <token>`; a
+missing or wrong token receives 401 with `WWW-Authenticate: Bearer`.
+
+The service-level default remains disabled. Do not reuse the local token outside
+the loopback lab.
+
 ### PostgreSQL host port publication
 
 The base Compose file does not publish PostgreSQL to the host. Inter-service
@@ -339,6 +351,9 @@ Configuration:
   `http://otel-collector:4318/v1/traces` for both services. The log endpoint is
   derived by replacing `/v1/traces` with `/v1/logs`. Port `4317` is the
   Collector's gRPC receiver and must not be used with the HTTP exporter.
+- `RENZU_FAULT_API_TOKEN` (unset by default) enables and protects the gateway
+  fault API. Compose and the host-side CLI scripts set it to the local-only
+  value described above.
 
 OTLP records stored in Loki carry `body`, `severity`, `traceid`, `spanid`,
 `attributes`, and `instrumentation_scope` in the log line. The `renzu` CLI uses
@@ -403,3 +418,6 @@ installed and is therefore also exported as an OTLP log record.
   under load, raise the corresponding limits in `compose.yaml` and re-test.
 - Health-check probes assume the service images ship the required probe tools
   (wget, curl, pg_isready). The pinned images used here include them.
+- The fault API is opt-in and bearer-gated, but faults have no automatic TTL and
+  fault toggles are not audit-logged; a crashed CLI can leave a fault active
+  until an explicit `DELETE` or a gateway restart.

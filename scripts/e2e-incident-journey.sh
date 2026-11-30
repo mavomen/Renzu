@@ -22,6 +22,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GATEWAY_URL="${RENZU_GATEWAY_URL:-http://127.0.0.1:8080}"
 TEMPO_URL="${RENZU_TEMPO_URL:-http://127.0.0.1:3200}"
+# Local-only token shared with the gateway fault API in compose.yaml.
+export RENZU_FAULT_API_TOKEN="${RENZU_FAULT_API_TOKEN:-local-fault-token}"
 REPORTS_DIR="$(mktemp -d)"
 DURATION=5
 RATE=10
