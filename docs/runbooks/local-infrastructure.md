@@ -354,6 +354,18 @@ Configuration:
 - `RENZU_FAULT_API_TOKEN` (unset by default) enables and protects the gateway
   fault API. Compose and the host-side CLI scripts set it to the local-only
   value described above.
+- `RENZU_FAULT_TTL_SECONDS` (unset by default) overrides the expiry timeout that
+  the CLI sends with fault-enable requests. Accepted values are 1–3600 seconds.
+  Scenario runs default to 300 seconds; load tests default to the configured
+  duration plus a 60-second grace period, capped at 3600 seconds.
+
+Fault-enable requests accept `ttl_seconds` (1–3600, default 300) and an optional
+`source` (`cli` or `manual`, default `manual`) as query parameters. Enabling a
+fault starts an in-memory expiry timer. An explicit `DELETE` cancels that timer;
+if the CLI exits without cleanup, the timer disables the fault automatically.
+Enable, disable, and TTL-expiry events use the `gateway::fault_audit` target with
+`fault`, `action`, `source`, `ttl_seconds`, and `expires_at_unix_secs` fields.
+They flow through the normal OTLP log bridge and do not include bearer tokens.
 
 OTLP records stored in Loki carry `body`, `severity`, `traceid`, `spanid`,
 `attributes`, and `instrumentation_scope` in the log line. The `renzu` CLI uses
@@ -418,6 +430,6 @@ installed and is therefore also exported as an OTLP log record.
   under load, raise the corresponding limits in `compose.yaml` and re-test.
 - Health-check probes assume the service images ship the required probe tools
   (wget, curl, pg_isready). The pinned images used here include them.
-- The fault API is opt-in and bearer-gated, but faults have no automatic TTL and
-  fault toggles are not audit-logged; a crashed CLI can leave a fault active
-  until an explicit `DELETE` or a gateway restart.
+- Fault TTL state and expiry timers are in-memory. A gateway restart clears
+  active faults, and audit events use the existing log pipeline rather than a
+  separate immutable audit store.

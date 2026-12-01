@@ -221,9 +221,9 @@ impl Telemetry {
         self.log_export_failures() == 0
     }
 
-    /// Build a handle with preset failure counters for unit tests.
-    #[cfg(test)]
-    pub(crate) fn with_counters(span_failures: u64, log_failures: u64) -> Self {
+    /// Build a handle with preset failure counters for tests.
+    #[doc(hidden)]
+    pub fn with_counters(span_failures: u64, log_failures: u64) -> Self {
         Self {
             inner: Arc::new(TelemetryInner {
                 provider: SdkTracerProvider::builder().build(),

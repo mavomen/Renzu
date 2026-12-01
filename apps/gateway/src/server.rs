@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Request, State},
+    extract::{Extension, RawQuery, Request, State},
     http::header::{AUTHORIZATION, CONTENT_TYPE},
     middleware::{self, Next},
     response::{Json, Response, Result},
@@ -10,10 +10,13 @@ use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry_http::HeaderExtractor;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{info, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -82,6 +85,204 @@ impl FaultState {
     }
 }
 
+const DEFAULT_FAULT_TTL_SECS: u64 = 300;
+const MAX_FAULT_TTL_SECS: u64 = 3_600;
+const FAULT_AUDIT_TARGET: &str = "gateway::fault_audit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FaultKind {
+    DatabaseLatency,
+    DownstreamTimeout,
+    ControlledError,
+    OtelCollector,
+    DatabaseConnection,
+}
+
+impl FaultKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            FaultKind::DatabaseLatency => "database-latency",
+            FaultKind::DownstreamTimeout => "downstream-timeout",
+            FaultKind::ControlledError => "controlled-error",
+            FaultKind::OtelCollector => "otel-collector",
+            FaultKind::DatabaseConnection => "database-connection",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FaultRequestMeta {
+    ttl: Duration,
+    source: &'static str,
+}
+
+fn parse_fault_request_meta(query: Option<String>) -> Result<FaultRequestMeta, AppError> {
+    let mut ttl_secs = DEFAULT_FAULT_TTL_SECS;
+    let mut source = "manual";
+
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "ttl_seconds" => {
+                    ttl_secs = value.parse::<u64>().map_err(|_| {
+                        AppError::InvalidRequest(format!("invalid fault TTL: {value}"))
+                    })?;
+                    if !(1..=MAX_FAULT_TTL_SECS).contains(&ttl_secs) {
+                        return Err(AppError::InvalidRequest(format!(
+                            "fault TTL must be between 1 and {MAX_FAULT_TTL_SECS} seconds"
+                        )));
+                    }
+                }
+                "source" => {
+                    source = match value {
+                        "cli" => "cli",
+                        "manual" => "manual",
+                        other => {
+                            return Err(AppError::InvalidRequest(format!(
+                                "invalid fault audit source: {other}"
+                            )))
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(FaultRequestMeta {
+        ttl: Duration::from_secs(ttl_secs),
+        source,
+    })
+}
+
+fn expiry_unix_secs(ttl: Duration) -> u64 {
+    SystemTime::now()
+        .checked_add(ttl)
+        .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn audit_fault(
+    fault: FaultKind,
+    action: &'static str,
+    source: &str,
+    ttl: Option<Duration>,
+    expires_at: Option<u64>,
+) {
+    tracing::info!(
+        target: FAULT_AUDIT_TARGET,
+        fault = fault.as_str(),
+        action = action,
+        source = source,
+        ttl_seconds = ttl.map(|value| value.as_secs()),
+        expires_at_unix_secs = expires_at,
+        "fault state changed"
+    );
+}
+
+struct FaultExpiry {
+    generation: u64,
+    task: JoinHandle<()>,
+}
+
+/// Coordinates fault toggles, bounded lifetimes, and audit events.
+#[derive(Clone)]
+pub struct FaultController {
+    state: Arc<FaultState>,
+    telemetry: Telemetry,
+    expiries: Arc<Mutex<HashMap<FaultKind, FaultExpiry>>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl FaultController {
+    /// Build a controller over shared fault state and telemetry state.
+    pub fn new(state: Arc<FaultState>, telemetry: Telemetry) -> Self {
+        Self {
+            state,
+            telemetry,
+            expiries: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn set_enabled(&self, fault: FaultKind, enabled: bool) {
+        match fault {
+            FaultKind::DatabaseLatency => self.state.set_db_latency(enabled),
+            FaultKind::DownstreamTimeout => self.state.set_downstream_timeout(enabled),
+            FaultKind::ControlledError => self.state.set_controlled_error(enabled),
+            FaultKind::OtelCollector => self.telemetry.set_collector_down(enabled),
+            FaultKind::DatabaseConnection => self.state.set_database_connection(enabled),
+        }
+    }
+
+    fn enable(&self, fault: FaultKind, ttl: Duration, source: &str) -> u64 {
+        let generation = self.generation.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let expires_at = expiry_unix_secs(ttl);
+
+        if let Some(previous) = self
+            .expiries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&fault)
+        {
+            previous.task.abort();
+        }
+
+        self.set_enabled(fault, true);
+
+        let controller = self.clone();
+        let task = tokio::spawn(async move {
+            sleep(ttl).await;
+            controller.expire_if_current(fault, generation);
+        });
+        self.expiries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(fault, FaultExpiry { generation, task });
+
+        audit_fault(fault, "enable", source, Some(ttl), Some(expires_at));
+        expires_at
+    }
+
+    fn disable(&self, fault: FaultKind, source: &str) {
+        let previous = self
+            .expiries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&fault);
+        if let Some(expiry) = previous {
+            expiry.task.abort();
+        }
+        self.generation.fetch_add(1, AtomicOrdering::SeqCst);
+        self.set_enabled(fault, false);
+        audit_fault(fault, "disable", source, None, None);
+    }
+
+    fn expire_if_current(&self, fault: FaultKind, generation: u64) {
+        let expired = {
+            let mut expiries = self
+                .expiries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(expiries.get(&fault), Some(expiry) if expiry.generation == generation) {
+                expiries.remove(&fault).is_some()
+            } else {
+                false
+            }
+        };
+
+        if expired {
+            self.set_enabled(fault, false);
+            audit_fault(fault, "expire", "ttl", None, None);
+        }
+    }
+}
+
 /// Whether the fault-control API was enabled at startup.
 #[derive(Clone, Copy)]
 pub struct FaultApiEnabled {
@@ -117,6 +318,7 @@ pub fn app(
     fault_api_token: Option<String>,
 ) -> Router {
     let fault_api_enabled = fault_api_token.is_some();
+    let fault_controller = Arc::new(FaultController::new(fault_state.clone(), telemetry.clone()));
     let router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -161,6 +363,7 @@ pub fn app(
         .layer(Extension(orders_client))
         .layer(Extension(fault_state))
         .layer(Extension(telemetry))
+        .layer(Extension(fault_controller))
         .layer(Extension(FaultApiEnabled {
             enabled: fault_api_enabled,
         }))
@@ -348,34 +551,56 @@ async fn order_forward(
 
 /// Enable database latency fault.
 async fn enable_db_latency(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_db_latency(true);
-    Json(serde_json::json!({ "fault": "database-latency", "enabled": true }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    let expires_at = controller.enable(FaultKind::DatabaseLatency, meta.ttl, meta.source);
+    Ok(Json(json!({
+        "fault": "database-latency",
+        "enabled": true,
+        "ttl_seconds": meta.ttl.as_secs(),
+        "expires_at_unix_secs": expires_at,
+    })))
 }
 
 /// Disable database latency fault.
 async fn disable_db_latency(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_db_latency(false);
-    Json(serde_json::json!({ "fault": "database-latency", "enabled": false }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    controller.disable(FaultKind::DatabaseLatency, meta.source);
+    Ok(Json(
+        json!({ "fault": "database-latency", "enabled": false }),
+    ))
 }
 
 /// Enable downstream timeout fault.
 async fn enable_downstream_timeout(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_downstream_timeout(true);
-    Json(serde_json::json!({ "fault": "downstream-timeout", "enabled": true }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    let expires_at = controller.enable(FaultKind::DownstreamTimeout, meta.ttl, meta.source);
+    Ok(Json(json!({
+        "fault": "downstream-timeout",
+        "enabled": true,
+        "ttl_seconds": meta.ttl.as_secs(),
+        "expires_at_unix_secs": expires_at,
+    })))
 }
 
 /// Disable downstream timeout fault.
 async fn disable_downstream_timeout(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_downstream_timeout(false);
-    Json(serde_json::json!({ "fault": "downstream-timeout", "enabled": false }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    controller.disable(FaultKind::DownstreamTimeout, meta.source);
+    Ok(Json(
+        json!({ "fault": "downstream-timeout", "enabled": false }),
+    ))
 }
 
 /// Request body for enabling controlled error fault.
@@ -386,60 +611,88 @@ struct ControlledErrorRequest {
 
 /// Enable controlled error fault.
 async fn enable_controlled_error(
-    Extension(fault_state): Extension<Arc<FaultState>>,
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
     body: Option<axum::extract::Json<ControlledErrorRequest>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_controlled_error(true);
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    let expires_at = controller.enable(FaultKind::ControlledError, meta.ttl, meta.source);
     let message = body
         .as_ref()
         .and_then(|b| b.message.as_deref())
         .unwrap_or("controlled error");
-    Json(serde_json::json!({
+    Ok(Json(json!({
         "fault": "controlled-error",
         "enabled": true,
-        "message": message
-    }))
+        "message": message,
+        "ttl_seconds": meta.ttl.as_secs(),
+        "expires_at_unix_secs": expires_at,
+    })))
 }
 
 /// Disable controlled error fault.
 async fn disable_controlled_error(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_controlled_error(false);
-    Json(serde_json::json!({ "fault": "controlled-error", "enabled": false }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    controller.disable(FaultKind::ControlledError, meta.source);
+    Ok(Json(
+        json!({ "fault": "controlled-error", "enabled": false }),
+    ))
 }
 
-/// Enable otel collector fault. The telemetry handle owns the flag so both
-/// exporters and readiness observe the same state.
+/// Enable otel collector fault. The controller owns the flag so both exporters
+/// and readiness observe the same state.
 async fn enable_otel_collector(
-    Extension(telemetry): Extension<Telemetry>,
-) -> Json<serde_json::Value> {
-    telemetry.set_collector_down(true);
-    Json(serde_json::json!({ "fault": "otel-collector", "enabled": true }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    let expires_at = controller.enable(FaultKind::OtelCollector, meta.ttl, meta.source);
+    Ok(Json(json!({
+        "fault": "otel-collector",
+        "enabled": true,
+        "ttl_seconds": meta.ttl.as_secs(),
+        "expires_at_unix_secs": expires_at,
+    })))
 }
 
 /// Disable otel collector fault.
 async fn disable_otel_collector(
-    Extension(telemetry): Extension<Telemetry>,
-) -> Json<serde_json::Value> {
-    telemetry.set_collector_down(false);
-    Json(serde_json::json!({ "fault": "otel-collector", "enabled": false }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    controller.disable(FaultKind::OtelCollector, meta.source);
+    Ok(Json(json!({ "fault": "otel-collector", "enabled": false })))
 }
 
 /// Enable database connection fault.
 async fn enable_database_connection(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_database_connection(true);
-    Json(serde_json::json!({ "fault": "database-connection", "enabled": true }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    let expires_at = controller.enable(FaultKind::DatabaseConnection, meta.ttl, meta.source);
+    Ok(Json(json!({
+        "fault": "database-connection",
+        "enabled": true,
+        "ttl_seconds": meta.ttl.as_secs(),
+        "expires_at_unix_secs": expires_at,
+    })))
 }
 
 /// Disable database connection fault.
 async fn disable_database_connection(
-    Extension(fault_state): Extension<Arc<FaultState>>,
-) -> Json<serde_json::Value> {
-    fault_state.set_database_connection(false);
-    Json(serde_json::json!({ "fault": "database-connection", "enabled": false }))
+    Extension(controller): Extension<Arc<FaultController>>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let meta = parse_fault_request_meta(query)?;
+    controller.disable(FaultKind::DatabaseConnection, meta.source);
+    Ok(Json(
+        json!({ "fault": "database-connection", "enabled": false }),
+    ))
 }
 
 pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
@@ -569,5 +822,61 @@ mod tests {
         assert!(!after.collector_down);
         assert_eq!(after.span_export_failures, 0);
         assert_eq!(after.log_export_failures, 0);
+    }
+
+    #[test]
+    fn fault_request_meta_defaults_and_validates_ttl() {
+        let default = parse_fault_request_meta(None).expect("defaults should parse");
+        assert_eq!(default.ttl, Duration::from_secs(DEFAULT_FAULT_TTL_SECS));
+        assert_eq!(default.source, "manual");
+
+        let explicit = parse_fault_request_meta(Some("ttl_seconds=42&source=cli".to_string()))
+            .expect("explicit values should parse");
+        assert_eq!(explicit.ttl, Duration::from_secs(42));
+        assert_eq!(explicit.source, "cli");
+
+        for invalid in ["ttl_seconds=0", "ttl_seconds=3601", "ttl_seconds=abc"] {
+            assert!(
+                parse_fault_request_meta(Some(invalid.to_string())).is_err(),
+                "expected invalid TTL to fail: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_request_meta_validates_audit_source() {
+        let error = parse_fault_request_meta(Some("source=other".to_string()))
+            .expect_err("unknown source should fail");
+        assert!(error.to_string().contains("invalid fault audit source"));
+    }
+
+    #[tokio::test]
+    async fn fault_controller_expires_after_ttl() {
+        let telemetry = Telemetry::with_counters(0, 0);
+        let controller = FaultController::new(Arc::new(FaultState::default()), telemetry.clone());
+
+        controller.enable(
+            FaultKind::OtelCollector,
+            Duration::from_millis(20),
+            "manual",
+        );
+        assert!(telemetry.collector_down());
+
+        sleep(Duration::from_millis(100)).await;
+        assert!(!telemetry.collector_down());
+    }
+
+    #[tokio::test]
+    async fn stale_fault_expiry_does_not_disable_current_fault() {
+        let telemetry = Telemetry::with_counters(0, 0);
+        let controller = FaultController::new(Arc::new(FaultState::default()), telemetry.clone());
+
+        controller.enable(FaultKind::OtelCollector, Duration::from_secs(2), "manual");
+
+        controller.expire_if_current(FaultKind::OtelCollector, 0);
+        assert!(telemetry.collector_down());
+
+        controller.expire_if_current(FaultKind::OtelCollector, 1);
+        assert!(!telemetry.collector_down());
     }
 }

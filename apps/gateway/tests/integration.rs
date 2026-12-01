@@ -1410,6 +1410,167 @@ async fn fault_routes_require_bearer_token() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn fault_expires_after_ttl_without_delete() {
+    let _guard = telemetry_test_guard().await;
+    let telemetry = Telemetry::with_counters(0, 0);
+    let router = router_with_fault_token(
+        test_pool(),
+        test_orders_client(),
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry.clone(),
+        Some(FAULT_API_TOKEN),
+    );
+
+    let enable = Request::builder()
+        .uri("/faults/otel-collector?ttl_seconds=1&source=cli")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(enable)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["ttl_seconds"].as_u64(), Some(1));
+    assert!(body["expires_at_unix_secs"].as_u64().is_some());
+
+    let ready = Request::builder()
+        .uri("/ready")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(ready)
+        .await
+        .expect("service should respond");
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["collector_down"], true);
+
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let ready = Request::builder()
+        .uri("/ready")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router.oneshot(ready).await.expect("service should respond");
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["collector_down"], false);
+}
+
+#[tokio::test]
+async fn invalid_fault_ttl_is_rejected() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app();
+
+    for query in [
+        "ttl_seconds=0",
+        "ttl_seconds=3601",
+        "ttl_seconds=abc",
+        "source=other",
+    ] {
+        let request = Request::builder()
+            .uri(format!("/faults/database-latency?{query}"))
+            .method("POST")
+            .header("authorization", bearer_header())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "query: {query}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&collect_body(response).await).unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "expected JSON error for {query}: {body}"
+        );
+    }
+}
+
+#[test]
+fn audit_log_records_fault_toggles() {
+    let _guard = blocking_telemetry_test_guard();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = captured.clone();
+    let subscriber = json_subscriber(captured);
+
+    tracing::subscriber::with_default(subscriber, || {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        runtime.block_on(async {
+            let telemetry = Telemetry::with_counters(0, 0);
+            let router = router_with_fault_token(
+                test_pool(),
+                test_orders_client(),
+                Arc::new(gateway::server::FaultState::default()),
+                telemetry,
+                Some(FAULT_API_TOKEN),
+            );
+
+            let enable = Request::builder()
+                .uri("/faults/database-latency?ttl_seconds=1&source=cli")
+                .method("POST")
+                .header("authorization", bearer_header())
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router
+                .clone()
+                .oneshot(enable)
+                .await
+                .expect("service should respond");
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let disable = Request::builder()
+                .uri("/faults/database-latency?source=cli")
+                .method("DELETE")
+                .header("authorization", bearer_header())
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router
+                .oneshot(disable)
+                .await
+                .expect("service should respond");
+            assert_eq!(response.status(), StatusCode::OK);
+        });
+    });
+
+    let output = String::from_utf8_lossy(&captured_clone.lock().unwrap()).to_string();
+    let audit_events: Vec<serde_json::Value> = output
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|value: &serde_json::Value| {
+            value["target"].as_str() == Some("gateway::fault_audit")
+        })
+        .collect();
+    assert_eq!(audit_events.len(), 2, "unexpected audit output:\n{output}");
+    assert!(!output.contains(FAULT_API_TOKEN), "token leaked into log");
+
+    let enable = audit_events
+        .iter()
+        .find(|event| event["fields"]["action"].as_str() == Some("enable"))
+        .expect("enable audit event missing");
+    assert_eq!(enable["fields"]["fault"], "database-latency");
+    assert_eq!(enable["fields"]["source"], "cli");
+    assert_eq!(enable["fields"]["ttl_seconds"].as_u64(), Some(1));
+    assert!(enable["fields"]["expires_at_unix_secs"].as_u64().is_some());
+
+    let disable = audit_events
+        .iter()
+        .find(|event| event["fields"]["action"].as_str() == Some("disable"))
+        .expect("disable audit event missing");
+    assert_eq!(disable["fields"]["fault"], "database-latency");
+    assert_eq!(disable["fields"]["source"], "cli");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn log_and_trace_share_trace_id() {
     let _guard = telemetry_test_guard().await;

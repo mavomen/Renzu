@@ -170,6 +170,7 @@ local overlay.
 | `RENZU_LOG_LEVEL` | gateway, orders | `info` | `tracing` filter |
 | `RENZU_ENVIRONMENT` | gateway, orders | `local` | Resource attribute |
 | `RENZU_FAULT_API_TOKEN` | gateway, `renzu`, E2E scripts | unset (gateway) / `local-fault-token` (Compose) | Enables `/faults/*` and is required as a bearer token |
+| `RENZU_FAULT_TTL_SECONDS` | `renzu` | `300` (scenarios), duration + `60`s (load tests) | Overrides CLI fault expiry, bounded to 1–3600 seconds |
 | `GF_SECURITY_ADMIN_USER` | Grafana | required | Set from `.env`; the example uses local-only `admin` |
 | `GF_SECURITY_ADMIN_PASSWORD` | Grafana | required | Set from `.env`; the example uses local-only `admin` |
 | `RENZU_DB_USER` / `RENZU_DB_PASSWORD` / `RENZU_DB_NAME` | Postgres | `renzu` / `renzu` / `renzu` | Local-only defaults |
@@ -185,7 +186,9 @@ exporters and must target `4318`.
 - Local lab only: loopback ports, opt-in local credentials, and no production
   storage or access control. The fault endpoints on the gateway are disabled
   unless `RENZU_FAULT_API_TOKEN` is set, and enabled endpoints require that token
-  as a bearer credential. Faults have no automatic TTL or audit log.
+  as a bearer credential. Faults expire automatically after a bounded TTL, and
+  enable, disable, and expiry events are emitted as structured audit logs. TTL
+  state is in-memory, so a gateway restart also clears active faults.
 - Loki labels application OTLP log streams `service_name=unknown_service`;
   `traceid` and `spanid` are in the log line, not indexed labels. Grafana has a
   log-to-trace derived field, but trace-to-log UI linking is not configured.
