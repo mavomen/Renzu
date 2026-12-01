@@ -99,6 +99,45 @@ Existing modules continue reading `RENZU_*` env vars directly in this release;
 
 ---
 
+### Secrets management
+
+**Status:** `IN_PROGRESS` (tracked as H-05 in `TODO.md`)
+
+Renzu avoids baking default credentials into the repository or the base Compose
+file. Secrets are supplied through environment variables or files, following the
+`*_FILE` convention: if `VAR_FILE` is set, the secret is read from the file at
+that path, which is how Docker secrets and Kubernetes mounted secret files are
+consumed.
+
+Local profile (Compose):
+
+- `compose.yaml` requires Grafana credentials from the environment
+  (`GF_SECURITY_ADMIN_USER`/`GF_SECURITY_ADMIN_PASSWORD`) and publishes no
+  PostgreSQL host port by default. PostgreSQL credentials use `RENZU_DB_USER`/
+  `RENZU_DB_PASSWORD` with no baked-in defaults outside `.env.example`.
+- The fault-control API token (`RENZU_FAULT_API_TOKEN`) has no default in the
+  base Compose file; it must be supplied through the environment.
+- `renzu up` generates a git-ignored `.env` with random credentials on first
+  run (via `scripts/generate-env.sh`). An existing `.env` is never overwritten,
+  and the file is written with mode 0600. `.env` is gitignored so credentials
+  are never committed.
+- `.env.example` documents every `RENZU_*` variable and local-only credential
+  values for the loopback lab. It is checked in as documentation only.
+
+CI:
+
+- `scripts/generate-env.sh` provides the same idempotent generation for direct
+  `docker compose` use.
+- gitleaks is run in CI (`.github/workflows/ci.yml`) with a scoped allowlist
+  (`.gitleaks.toml`) so the documented example credentials in `.env.example`
+  and the local-only test tokens in `ci.yml` are not flagged; real secrets
+  committed anywhere else are still flagged.
+
+Existing modules continue reading `RENZU_*` env vars directly; `*_FILE` support
+is added gradually and is not yet wired into every consumer.
+
+---
+
 ## 3. P0: MVP Features
 
 ### F-001: Reference Repository Reconnaissance

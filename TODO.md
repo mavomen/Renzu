@@ -142,8 +142,9 @@ task marked [BLOCKED] until its dependency is resolved.
   random credentials into a git-ignored .env on first `renzu up`. Add gitleaks
   to CI.
   Files: compose.yaml, .github/workflows/ci.yml, scripts/.
-  Status: NOT IMPLEMENTED — no .env generation exists; ci.yml has no gitleaks
-  step. cc944e2 attribution removed (cc944e2 does not touch ci.yml).
+  Status: IN_PROGRESS — `scripts/generate-env.sh` generates an idempotent,
+  git-ignored `.env` on `renzu up`; `renzu up` invokes it; gitleaks added to CI
+  with a scoped allowlist; `*_FILE` convention documented in compose.yaml.
 
 - [ ] **H-06: Graceful shutdown.**
   SIGTERM drains in-flight requests (axum with_graceful_shutdown), then shuts
