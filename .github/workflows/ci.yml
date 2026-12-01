@@ -36,6 +36,20 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  # Secret scanning. Scoped via .gitleaks.toml so documented example
+  # credentials (.env.example) and local-only CI test tokens (ci.yml) are not
+  # flagged. This job is separate from `checks` so it never blocks it.
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run gitleaks secret scan
+        uses: zricethezav/gitleaks-action@v2
+        with:
+          config: .gitleaks.toml
+
   # Fast lane on pushes and PRs; full suite on nightly and manual dispatch.
   # Keep the check name stable because it is required by branch protection.
   e2e:

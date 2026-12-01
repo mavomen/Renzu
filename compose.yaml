@@ -11,6 +11,15 @@
 #   docker compose -f compose.yaml -f compose.local.yaml up -d
 # Validate that path without Docker:
 #   docker compose -f compose.yaml -f compose.local.yaml config
+#
+# Secrets: no default credentials are baked into this file outside the local
+# profile. Credentials are supplied through the environment (see .env.example)
+# or, where applicable, through the `*_FILE` convention (e.g.
+# `GF_SECURITY_ADMIN_PASSWORD_FILE=/run/secrets/...`) for Docker secrets or
+# Kubernetes mounted secret files. Operators reading these variables should
+# prefer the file variant when the corresponding `*_FILE` variable is set.
+# The variables involved: GF_SECURITY_ADMIN_USER/PASSWORD,
+# RENZU_GRAFANA_USER/PASSWORD, RENZU_FAULT_API_TOKEN, RENZU_DB_USER/PASSWORD.
 
 services:
   tempo:

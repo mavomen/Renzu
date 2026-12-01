@@ -1,0 +1,19 @@
+# Gitleaks configuration for the Renzu repository.
+#
+# Scoped to avoid flagging documented example credentials and local-only CI
+# test tokens:
+#   - .env.example   local-only example credentials (never real secrets)
+#   - ci.yml         local-only test credentials for the loopback Compose lab
+#
+# Real secrets committed anywhere else are still flagged.
+
+[allowlist]
+  description = "Renzu local observability lab: documented example credentials and local-only CI test tokens"
+  paths = [
+    ".env.example",
+    ".github/workflows/ci.yml",
+  ]
+  regexes = [
+    "(?i)\\badmin\\b",
+    "(?i)local-fault-token",
+  ]
