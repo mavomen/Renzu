@@ -12,11 +12,10 @@
 use crate::scenarios::default_registry;
 use crate::scenarios::runner;
 use hdrhistogram::Histogram;
-use reqwest::{blocking::Client as BlockingClient, Client};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::runtime::Runtime;
 
 /// Base URL of the gateway fault-control and health API.
 const GATEWAY_BASE_URL: &str = "http://127.0.0.1:8080";
@@ -312,7 +311,7 @@ pub fn validate_config(config: &LoadTestConfig) -> Result<(), LoadTestError> {
 /// Returns a [`LoadTestError`] if the gateway is unreachable, the fault cannot
 /// be enabled or disabled, or load generation fails. The fault is always
 /// disabled on the way out, even when load generation fails.
-pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTestError> {
+pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTestError> {
     validate_config(config)?;
 
     let registry = default_registry();
@@ -320,9 +319,10 @@ pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTest
         .find(&config.scenario)
         .ok_or_else(|| LoadTestError::UnknownScenario(config.scenario.clone()))?;
 
-    // Blocking client for gateway health checks and fault enable/disable.
-    // The scenarios runner keeps using this blocking client unchanged.
-    let client = BlockingClient::builder()
+    // Async client for gateway health checks, fault enable/disable, and load
+    // generation — all driven without a blocking client or a separate Tokio
+    // runtime.
+    let client = Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()
         .map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
@@ -332,6 +332,7 @@ pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTest
     let health_response = client
         .get(&health_url)
         .send()
+        .await
         .map_err(|e| LoadTestError::GatewayUnreachable(e.to_string()))?;
     if !health_response.status().is_success() {
         return Err(LoadTestError::GatewayUnreachable(format!(
@@ -340,21 +341,18 @@ pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTest
         )));
     }
 
-    // Enable the scenario's fault (if any), then always clean up.
-    runner::enable_fault(&client, scenario).map_err(LoadTestError::EnableFault)?;
+    // Enable the scenario's fault (if any), then always clean up. The TTL is a
+    // dead-man's switch: it outlives the planned workload but cannot pin a
+    // fault open if this process crashes before cleanup.
+    let ttl_seconds =
+        runner::fault_ttl_seconds(Some(config.duration)).map_err(LoadTestError::EnableFault)?;
+    runner::enable_fault(&client, scenario, ttl_seconds)
+        .await
+        .map_err(LoadTestError::EnableFault)?;
 
-    // Async client for load generation, driven by a Tokio runtime created
-    // here so `main.rs` can stay synchronous.
-    let runtime = Runtime::new().map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
-    let async_client = Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
-    let config = config.clone();
-    let generate_result =
-        runtime.block_on(async move { generate_load(&async_client, &config).await });
+    let generate_result = generate_load(&client, config).await;
 
-    let disable_result = runner::disable_fault(&client, scenario);
+    let disable_result = runner::disable_fault(&client, scenario).await;
 
     let mut result = match generate_result {
         Ok(result) => result,

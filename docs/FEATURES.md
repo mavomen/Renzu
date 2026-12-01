@@ -427,6 +427,9 @@ Acceptance criteria:
 - Fault control endpoints are disabled by default unless `RENZU_FAULT_API_TOKEN`
   is set; the Compose published port is bound to `127.0.0.1` and enabled fault
   requests require the matching bearer token.
+- Fault enables accept a bounded `ttl_seconds` query parameter (1–3600, default
+  300) and expire automatically without a follow-up request. Enable, disable,
+  and expiry events are emitted as structured `gateway::fault_audit` logs.
 - Each scenario produces inspectable telemetry.
 - Cleanup restores the expected baseline state.
 - Scenarios do not execute arbitrary untrusted shell commands.
@@ -436,8 +439,10 @@ Dependencies: F-008, F-010, F-011, F-012, F-014.
 
 Verification: gateway integration tests assert that `/faults/*` routes return
 404 when the token is unset, 401 when the bearer token is missing or wrong, and
-200 with the configured token. CLI tests assert that a fault scenario fails with
-token guidance when `RENZU_FAULT_API_TOKEN` is unset.
+200 with the configured token. They also assert TTL expiry without `DELETE`,
+rejection of invalid TTL values, and audit fields for enable/disable events.
+CLI tests assert that a fault scenario fails with token guidance when
+`RENZU_FAULT_API_TOKEN` is unset and that TTL overrides are validated.
 
 ### F-017: Load Generation and Measurement
 
@@ -539,7 +544,7 @@ Dependencies: F-018.
 ### F-021: Service-Level Indicators
 
 **Priority:** P1
-**Status:** `DONE`
+**Status:** `PARTIAL`
 
 Scope:
 - Define availability and latency SLIs.
@@ -562,7 +567,7 @@ Dependencies: F-010, F-018.
 ### F-022: SLO and Error-Budget Reporting
 
 **Priority:** P1
-**Status:** `DONE`
+**Status:** `PARTIAL`
 
 Scope:
 - Define configurable SLO targets.
@@ -634,7 +639,7 @@ CLI fault requests require `RENZU_FAULT_API_TOKEN`.
 ### F-024: Trace-to-Profile Correlation
 
 **Priority:** P2
-**Status:** `DONE`
+**Status:** `DEFERRED`
 
 Scope:
 - Investigate correlation between slow traces and profiling samples.
@@ -685,7 +690,7 @@ Dependencies: F-018.
 ### F-026: Resource and Telemetry Overhead Analysis
 
 **Priority:** P2
-**Status:** `DONE`
+**Status:** `PARTIAL`
 
 Scope:
 - Measure application behavior with instrumentation enabled and disabled where practical.

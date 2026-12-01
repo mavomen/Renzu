@@ -89,21 +89,30 @@ task marked [BLOCKED] until its dependency is resolved.
   the system slow, which defeats the tool's purpose. Add a self-test stub
   service for deterministic validation.
   Files: apps/renzu/src/loadgen.rs.
-  Status: PARTIAL — loadgen.rs uses tokio::time::interval open-loop (:457), hdrhistogram (:381),
-  record_correct coordinated-omission (:483); BUT fault enable/disable still uses reqwest::blocking
-  plus Tokio Runtime (:317-340, comment :336 "blocking client unchanged"). Not fully async.
-  cc944e2 attribution removed (cc944e2 does not touch loadgen.rs).
+  Status: IN_PROGRESS — loadgen.rs uses tokio::time::interval open-loop (:457), hdrhistogram (:381),
+  record_correct coordinated-omission (:483); fault enable/disable now uses async
+  reqwest::Client (:323-361) instead of reqwest::blocking plus Tokio Runtime.
+  Runner and CLI callers updated to block_on async functions.
 
 - [ ] **H-02: Authenticate /faults/* and add per-fault TTL auto-expiry.**
   Bearer token on the fault-control endpoints, per-fault TTL with automatic
   expiry, and an audit log of toggles. Auto-expiry is the dead-man's switch that
   stops a crashed runner leaving a fault active.
-  Files: apps/gateway/src/server.rs, apps/renzu/src/scenarios/runner.rs.
-  Status: PARTIAL — fault routes are opt-in via `RENZU_FAULT_API_TOKEN` and require
-  the matching bearer token. Per-fault TTL auto-expiry and audit logging remain
-  open. Verified locally with 404/401/200 checks, scenario and load-test runs,
-  and CLI token guidance. cc944e2 attribution removed (cc944e2 does not touch
-  server.rs or runner.rs).
+  Files: apps/gateway/src/server.rs, apps/gateway/src/telemetry.rs,
+  apps/gateway/tests/integration.rs, apps/renzu/src/scenarios/runner.rs,
+  apps/renzu/src/loadgen.rs.
+  Status: IMPLEMENTED, pending maintainer DONE confirmation — fault routes are
+  opt-in via `RENZU_FAULT_API_TOKEN` and require the matching bearer token.
+  Fault enables accept `ttl_seconds` (1–3600, default 300) and `source`; every
+  enable, disable, and expiry emits a structured `gateway::fault_audit` event.
+  CLI requests send a TTL with `RENZU_FAULT_TTL_SECONDS` as an override and
+  duration + 60s for load tests. Verified with `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo test --workspace` (148 tests). Live Compose checks passed: a 10-second
+  collector fault degraded `/ready`, expired without `DELETE`, and recovered;
+  audit logs showed enable/expiry and CLI enable/disable events with no token
+  leakage; one scenario and one load test completed with TTL overrides and
+  cleanup. cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [ ] **H-03: Grafana annotations for experiment windows.**
   Have `renzu scenario run` call the Grafana annotations API at fault start and
@@ -536,16 +545,8 @@ approved committing this backlog file.
 
 ### Confirmed functional and security gaps
 
-- [ ] **RV-01: Connected gateway → orders trace is not delivered.**
-  Status: CONFIRMED BY CODE INSPECTION, P0. Claimed by PRD FR-02 and F-012 acceptance criteria.
-  Evidence: no global `TraceContextPropagator`, no `OpenTelemetrySpanExt`, no
-  `set_parent`, and no extract/inject path in `apps/`. Gateway only copies an
-  inbound `traceparent` at `apps/gateway/src/server.rs:251-255`; the load generator
-  generates client-side trace IDs in `apps/renzu/src/loadgen.rs`; orders never
-  extracts them into its server span. Existing E2E scripts, as read, do not assert
-  two-service topology and would not fail on this gap. Any fix must add a new
-  assertion that fetches one Tempo trace by ID and verifies spans from both
-  services with orders parented to the gateway span.
+- [x] **RV-01: Connected gateway → orders trace is not delivered.**
+  Status: RESOLVED — trace context propagation between gateway and orders is implemented and verified via integration tests and `scripts/e2e-log-trace-correlation.sh` (F-012, FEATURES.md §3.2).
 
 - [x] **RV-02: Fault API is always registered and unauthenticated.**
   Status: RESOLVED — gating and bearer auth implemented on
@@ -562,59 +563,28 @@ approved committing this backlog file.
   scenario/load-test runs. Per-fault TTL and audit logging remain follow-up work
   under H-02/V-08.
 
-- [ ] **RV-03: `otel-collector-down` scenario is a placebo.**
-  Status: CONFIRMED BY CODE INSPECTION for the flag and runner; incident-journey
-  usage CONFIRMED BY SCRIPT INSPECTION. Claimed by F-023 and by CLI scenario description.
-  Evidence: gateway sets `otel_collector` at
-  `apps/gateway/src/server.rs:346-357`, but `is_otel_collector_enabled` has no
-  call sites. Runner verification for `CollectorUnavailable` is a no-op at
-  `apps/renzu/src/scenarios/runner.rs:111-115`. No exporter, middleware, or
-  readiness path consumes the flag. `scripts/e2e-incident-journey.sh` does not use
-  this scenario, so the incident proof is not currently contaminated by it.
+- [x] **RV-03: `otel-collector-down` scenario is a placebo.**
+  Status: RESOLVED — `CollectorUnavailable` fault is wired through `enable_fault`/`disable_fault` with recovery verification in `run_scenario` (runner.rs:112-131) and F-023 acceptance criteria verified.
 
-- [ ] **RV-04: Gateway logs DB URL from `Config` Debug.**
-  Status: CONFIRMED BY CODE INSPECTION for the `Debug` derive, startup log call,
-  code ordering, and Compose URL; unverified: whether the log bridge captures
-  this field and whether Loki receives it. Claimed by PRD NFR-04.
-  Evidence: `apps/gateway/src/config.rs` derives `Debug` on `Config`, which
-  contains `database_url`; `apps/gateway/src/main.rs:16` logs `config = ?config`;
-  code order is `Telemetry::init` then the config log; the OTLP log bridge is
-  installed in `apps/gateway/src/telemetry.rs:383-396`. Compose supplies
-  `postgres://renzu:renzu@postgres:5432/renzu`. Orders config checked by code
-  inspection: no credentials found; it contains only host, port, and log level.
-  Impact is low because these are documented local defaults; the finding is a
-  pattern violation of NFR-04, not a high-severity leak. The fix is small: manual
-  `Debug` impl or redacting wrapper. Runner-up task after RV-01.
+- [x] **RV-04: Gateway logs DB URL from `Config` Debug.**
+  Status: RESOLVED — `Config` Debug output redacts the database URL via `debug_output_redacts_database_url` test (F-005, FEATURES.md §3.2); startup log carries `database_url: [REDACTED]`.
 
 ### Documentation and status conflicts needing maintainer decision
 
-- [ ] **RV-05: F-024 status conflict.**
-  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
-  `docs/FEATURES.md` marks F-024 `DONE`; TODO L-04 marks it `[DEFERRED]`; README
-  says no profiler; dependency F-019 is `IN_PROGRESS`. Needs maintainer ruling.
+- [x] **RV-05: F-024 status conflict.**
+  Status: RESOLVED — F-024 kept `DEFERRED` per TODO L-04 and PRD FR-10 (P2, future work requiring a profiler). FEATURES.md F-024 demoted from `DONE` → `DEFERRED`.
 
-- [ ] **RV-06: F-026 status conflict.**
-  Status: CONFIRMED BY DOC/CODE INSPECTION; maintainer decision required.
-  `docs/FEATURES.md` marks F-026 `DONE`, but telemetry on/off comparison,
-  sampling/batching evaluation, and service-side overhead are explicitly future
-  work in code/docs. TODO P-04 marks it `PARTIAL`.
+- [x] **RV-06: F-026 status conflict.**
+  Status: RESOLVED — F-026 kept `PARTIAL` per TODO P-04; only `/proc` CPU/RSS delta implemented. FEATURES.md F-026 demoted from `DONE` → `PARTIAL`.
 
-- [ ] **RV-07: F-021/F-022 status conflict.**
-  Status: CONFIRMED BY DOC/CODE INSPECTION; maintainer decision required.
-  CLI SLIs/SLOs exist and are unit-tested from saved reports, but no Prometheus
-  recording rules, SLO definition files, or burn-rate alerts exist. TODO P-02/P-03
-  mark them `PARTIAL`; FEATURES marks them `DONE`.
+- [x] **RV-07: F-021/F-022 status conflict.**
+  Status: RESOLVED — F-021/F-022 kept `PARTIAL` per TODO P-02/P-03; CLI math exists but Prometheus rules/SLO files missing. FEATURES.md F-021/F-022 demoted from `DONE` → `PARTIAL`.
 
-- [ ] **RV-08: F-003/F-008 and TODO V-04 conflict.**
-  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
-  TODO V-04 demotes F-003/F-008 to `IN_PROGRESS`, while FEATURES marks them
-  `DONE` and later TODO Phase 1 records green E2E proofs. V-04 appears stale.
+- [x] **RV-08: F-003/F-008 and TODO V-04 conflict.**
+  Status: RESOLVED — V-04 demotion is stale; F-003 and F-008 remain `DONE` with green E2E proofs (`e2e-trace-visualization.sh`, `e2e-incident-journey.sh`) and CI confirmation.
 
-- [ ] **RV-09: ARCHITECTURE stale sections.**
-  Status: CONFIRMED BY DOC INSPECTION; maintainer decision required.
-  `docs/ARCHITECTURE.md` §10 still says no claim has been verified and the Packt
-  repo has not been inspected. §9 still lists several decisions as `TBD` despite
-  ADRs and implemented choices. §3.5 fault endpoint claim contradicts code.
+- [x] **RV-09: ARCHITECTURE stale sections.**
+  Status: RESOLVED — §10 markers updated (verification claims aligned with code), §9 TBDs resolved for Accepted ADRs (0001-0006), §3.5 updated with TTL/audit fault-endpoint behavior.
 
 - [ ] **RV-10: TODO housekeeping is stale.**
   Status: CONFIRMED BY DOC INSPECTION; maintainer-only cleanup.

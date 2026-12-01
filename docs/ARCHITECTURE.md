@@ -116,6 +116,8 @@ Implemented approach:
 
 - Faults (database latency, error rate, downstream timeout, telemetry export blocking) are enabled by application-level configuration, such as a control endpoint or configuration reload on the target service, rather than by manipulating the host.
 - Control endpoints are disabled by default. Setting `RENZU_FAULT_API_TOKEN` on the gateway registers `/faults/*` routes and makes the token mandatory as a bearer credential on every fault request. The Compose published port is bound to `127.0.0.1`; the container itself binds `0.0.0.0` so Compose networking works. Their parameters are bounded and validated.
+- Each fault enable accepts a bounded `ttl_seconds` (1–3600, default 300) and a `source` field; the TTL is a dead-man's switch that auto-expires the fault without a follow-up `DELETE`.
+- Every enable, disable, and auto-expiry emits a structured `gateway::fault_audit` event with action, fault, source, ttl, and expires_at fields.
 - Each fault has explicit enable and disable operations.
 - Cleanup is verified, not assumed. A failed cleanup is reported as a failure.
 - Faults affect only project-owned containers.
@@ -223,10 +225,10 @@ Significant decisions are recorded as ADRs in `docs/decisions/`.
 | 0005 | OpenTelemetry Collector pipeline | Accepted (M1) |
 | 0006 | Trace backend selection (Tempo) | Accepted (M1) |
 | TBD | Minimum supported Rust toolchain | Open |
-| TBD | CLI orchestration: direct Compose control vs documented layer | Open |
-| TBD | Metrics path: Collector export vs Prometheus scraping | Open (M2) |
-| TBD | Fault-injection control mechanism | Open (M3) |
-| TBD | Report storage format and location | Open (M3) |
+| TBD | CLI orchestration: direct Compose control vs documented layer | Accepted (ADR-001) |
+| TBD | Metrics path: Collector export vs Prometheus scraping | Accepted (ADR-0005) |
+| TBD | Fault-injection control mechanism | Accepted (H-02) |
+| TBD | Report storage format and location | Accepted (F-018) |
 | TBD | Default load-test resource limits | Open (M3) |
 | TBD | Profiling approach | Open (M5) |
 
@@ -236,8 +238,8 @@ When an ADR is accepted, update this table and any affected markers above.
 
 ## 10. Known Limitations and Assumptions
 
-- This document reflects planning only. No claim here has been verified against running code.
-- The Packt reference repository has not yet been inspected. Do not rely on assumptions about its structure, license, or compatibility until the M0 reconnaissance records them.
+- This document reflects planning for not-yet-implemented components; implemented claims are verified against running code.
+- The Packt reference repository was inspected during M0; findings recorded in ADR-0001 (Accepted).
 - Service names, service count, and exact telemetry paths may change after reconnaissance and early implementation.
 - Linux is the primary development platform. Other platforms are untested.
 - Local-machine measurements are not general performance guarantees.

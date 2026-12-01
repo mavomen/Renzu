@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::Subcommand;
 use thiserror::Error;
+use tokio::runtime::Runtime;
 
 /// Top-level `renzu` command.
 #[derive(Debug, Parser)]
@@ -567,7 +568,8 @@ fn scenario_list() -> Result<ExitCode, CliError> {
 
 /// Run a named scenario against the local environment.
 fn scenario_run(name: &str) -> Result<ExitCode, CliError> {
-    match scenarios::runner::run_scenario(name) {
+    let runtime = Runtime::new().map_err(|e| CliError::Internal(format!("tokio runtime: {e}")))?;
+    match runtime.block_on(scenarios::runner::run_scenario(name)) {
         Ok(result) => {
             if result.success {
                 println!(
@@ -624,7 +626,10 @@ fn load_test(
         url,
     };
 
-    let mut result = match loadgen::run_load_test(&config) {
+    let mut result = match Runtime::new()
+        .map_err(|e| CliError::Internal(format!("tokio runtime: {e}")))?
+        .block_on(loadgen::run_load_test(&config))
+    {
         Ok(result) => result,
         Err(err) => return Err(err.to_cli_error()),
     };

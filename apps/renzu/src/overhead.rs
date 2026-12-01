@@ -22,6 +22,7 @@ use crate::loadgen::{run_load_test, LoadTestConfig, Workload};
 use std::fs;
 use std::io;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 
 /// Default number of clock ticks per second on Linux (`CLK_TCK`).
 const CLK_TCK: f64 = 100.0;
@@ -197,8 +198,10 @@ pub fn measure_overhead(
         url: url.to_string(),
     };
 
-    let result =
-        run_load_test(&config).map_err(|e| io::Error::other(format!("load test failed: {e}")))?;
+    let result = Runtime::new()
+        .map_err(|e| io::Error::other(format!("tokio runtime: {e}")))?
+        .block_on(run_load_test(&config))
+        .map_err(|e| io::Error::other(format!("load test failed: {e}")))?;
 
     let after = read_resource_sample()?;
 
