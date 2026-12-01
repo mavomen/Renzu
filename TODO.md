@@ -130,9 +130,11 @@ task marked [BLOCKED] until its dependency is resolved.
   startup with actionable errors; documented schema. Add a `renzu config
   validate` command.
   Files: new config module, apps/renzu/src/, docs/.
-  Status: NOT IMPLEMENTED — lib.rs Command enum has NO Config variant; no config
-  module exists; no `renzu config validate` command. cc944e2 attribution removed
-  (cc944e2 does not touch lib.rs).
+  Status: IN_PROGRESS — new `apps/renzu/src/config.rs` defines `Config`,
+  `ConfigError`, `Config::load()` (defaults → file → env), validation, and
+  `ConfigCommand::Validate`; `lib.rs` gains `Command::Config` and loads config
+  at startup; `renzu config validate` prints a secret-redacted summary.
+  cc944e2 attribution removed (cc944e2 does not touch lib.rs).
 
 - [ ] **H-05: Secrets management.**
   No default credentials outside the local profile; secrets via env/file
