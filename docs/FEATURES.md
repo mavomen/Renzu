@@ -237,6 +237,25 @@ Acceptance criteria:
 
 Dependencies: F-002.
 
+#### Graceful shutdown
+
+The gateway and orders HTTP services handle SIGTERM and SIGINT by draining
+in-flight requests before exiting:
+
+- On SIGTERM/SIGINT, `axum::serve` stops accepting new connections via
+  `with_graceful_shutdown` and waits for in-flight requests to complete.
+- Once `serve` returns, the gateway flushes telemetry providers (bounded by
+  the 5s `SHUTDOWN_TIMEOUT`) and closes the database pool; orders flushes
+  telemetry only. `main` then calls `telemetry.shutdown()`.
+- `/health` is liveness (always responds "healthy"). `/ready` is readiness
+  (gateway: telemetry + PostgreSQL; orders: telemetry only). Compose
+  healthchecks `/health`; `/ready` is intended for load balancers.
+- No hard process-exit deadline is added; telemetry flush failures are logged
+  as warnings, never fatal.
+
+Signal-handling unit tests guard the process-global `tokio::signal::unix`
+state with a per-module `Mutex` to avoid flakiness in parallel test runs.
+
 ### F-005: Structured Application Logging
 
 **Status:** `DONE`

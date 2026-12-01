@@ -151,9 +151,10 @@ task marked [BLOCKED] until its dependency is resolved.
   down tracer/meter/logger providers with a bounded timeout and closes the DB
   pool. Separate liveness vs readiness.
   Files: apps/*/src/main.rs, apps/*/src/server.rs, apps/*/src/telemetry.rs.
-  Status: NOT IMPLEMENTED — server.rs:368-401 run() uses axum::serve without
-  with_graceful_shutdown; no SIGTERM handling. main.rs:6-8 has no signal
-  handling. cc944e2 attribution removed (cc944e2 does not touch these files).
+  Status: IN_PROGRESS — `with_graceful_shutdown` added to `run()` in both
+  `apps/gateway/src/server.rs` and `apps/orders/src/server.rs`, with
+  `shutdown_signal()` handling SIGTERM/SIGINT and per-module `Mutex`-guarded
+  unit tests. `main.rs` already calls `telemetry.shutdown()` after `run()`.
 
 - [ ] **H-07: Backpressure and limits.**
   Bounded queues everywhere; memory_limiter in the Collector; load-shedding
