@@ -61,6 +61,44 @@ The stages in Section 6 are an implementation ordering, not a restatement of mil
 
 ---
 
+### Configuration layering (`renzu config validate`)
+
+The `renzu` CLI resolves configuration in precedence order (lowest to highest):
+defaults < config file (`renzu.json`) < environment variables (`RENZU_*`) < CLI
+flags. The config file is `renzu.json` in the current working directory, or the
+path named by `RENZU_CONFIG_FILE`. It uses JSON (no new dependencies) and
+rejects unknown fields.
+
+`renzu config validate` loads the configuration, validates every field, prints
+`config OK` plus a secret-redacted summary, and exits non-zero on invalid
+values. `fault_api_token` and `grafana_password` are always redacted
+(`[REDACTED]`) and never printed in cleartext.
+
+Config fields:
+
+| Field | Env var | Default |
+|---|---|---|
+| `compose_file` | — | `None` |
+| `fault_api_token` | `RENZU_FAULT_API_TOKEN` | `None` |
+| `fault_ttl_seconds` | `RENZU_FAULT_TTL_SECONDS` | `300` |
+| `tempo_url` | `RENZU_TEMPO_URL` | `http://127.0.0.1:3200` |
+| `grafana_url` | `RENZU_GRAFANA_URL` | `http://127.0.0.1:3000` |
+| `grafana_user` | `RENZU_GRAFANA_USER` | `None` |
+| `grafana_password` | `RENZU_GRAFANA_PASSWORD` | `None` |
+| `reports_dir` | `RENZU_REPORTS_DIR` | `./reports` |
+| `environment` | `RENZU_ENVIRONMENT` | `local` |
+| `log_level` | `RENZU_LOG_LEVEL` | `info` |
+
+`fault_ttl_seconds` must be between 1 and 3600. All other fields must be
+non-empty when set. Config validation errors are actionable and never panic;
+missing config files fall back to defaults unless `RENZU_CONFIG_FILE` names an
+explicitly missing file.
+
+Existing modules continue reading `RENZU_*` env vars directly in this release;
+`Config` is additive and is the single source of truth for `config validate`.
+
+---
+
 ## 3. P0: MVP Features
 
 ### F-001: Reference Repository Reconnaissance

@@ -9,6 +9,7 @@
 //! compares two saved experiment reports and prints metric deltas.
 
 mod compare;
+mod config;
 mod diagnose;
 mod grafana;
 mod loadgen;
@@ -169,6 +170,11 @@ enum Command {
         #[arg(long, default_value = "false")]
         json: bool,
     },
+    /// Inspect and validate the resolved configuration.
+    Config {
+        #[command(subcommand)]
+        subcommand: config::ConfigCommand,
+    },
 }
 
 /// Scenario subcommands.
@@ -280,17 +286,29 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    match Cli::try_parse_from(args) {
-        Ok(cli) => dispatch(cli.command),
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
-            ExitCode::from(err.exit_code() as u8)
+            return ExitCode::from(err.exit_code() as u8);
         }
-    }
+    };
+
+    // Load configuration at startup so validation errors surface immediately
+    // for every command, before any handler runs.
+    let config = match config::Config::load() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    dispatch(cli.command, &config)
 }
 
 /// Dispatch a parsed command to its handler.
-fn dispatch(command: Command) -> ExitCode {
+fn dispatch(command: Command, config: &config::Config) -> ExitCode {
     match command {
         Command::Up { compose_file } => run_or_report(|| run_up(compose_file)),
         Command::Status { compose_file } => run_or_report(|| run_status(compose_file)),
@@ -339,6 +357,9 @@ fn dispatch(command: Command) -> ExitCode {
         } => run_or_report(move || {
             measure_overhead_command(&scenario, duration, rate, concurrency, &url, json)
         }),
+        Command::Config { subcommand } => match subcommand {
+            config::ConfigCommand::Validate => run_or_report(move || config_validate(config)),
+        },
     }
 }
 
@@ -953,4 +974,17 @@ fn measure_overhead_command(
             "failed to measure overhead: {err}"
         ))),
     }
+}
+
+/// Validate the resolved configuration and print a secret-redacted summary.
+///
+/// Validation errors are [`CliError::Usage`] (exit 2) so invalid configuration
+/// is clearly distinguished from orchestration failures (exit 1).
+fn config_validate(config: &config::Config) -> Result<ExitCode, CliError> {
+    config
+        .validate()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    println!("config OK");
+    println!("{config}");
+    Ok(ExitCode::from(0))
 }
