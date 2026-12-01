@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{info, Span};
@@ -727,17 +728,30 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
     )
     .layer(MetricsLayer::new(metrics));
     info!(address = %addr, "gateway listening");
-    let result = axum::serve(listener, app).await;
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
     let _ = metrics_handle.shutdown();
     pool.close().await;
     result.map_err(|e| AppError::Internal(format!("server error: {e}")))?;
     Ok(())
 }
 
+async fn shutdown_signal() {
+    let mut terminate = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+    let mut interrupt = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
+    tokio::select! {
+        _ = terminate.recv() => {},
+        _ = interrupt.recv() => {},
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     fn lazy_pool() -> Arc<db::DbPool> {
         Arc::new(
@@ -878,5 +892,59 @@ mod tests {
 
         controller.expire_if_current(FaultKind::OtelCollector, 1);
         assert!(!telemetry.collector_down());
+    }
+
+    static SIGNAL_TEST_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    #[link(name = "c")]
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    const SIGTERM: i32 = 15;
+
+    #[tokio::test]
+    async fn shutdown_signal_returns_when_sigterm_received() {
+        let _guard = SIGNAL_TEST_MUTEX.lock().await;
+        let (tx, rx) = oneshot::channel::<()>();
+        let pid = std::process::id() as i32;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = unsafe { kill(pid, SIGTERM) };
+            let _ = tx.send(());
+        });
+        shutdown_signal().await;
+        rx.await.expect("SIGTERM should have been sent to self");
+    }
+
+    #[tokio::test]
+    async fn serve_returns_after_graceful_shutdown() {
+        let _guard = SIGNAL_TEST_MUTEX.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let app = Router::new().route("/health", get(health));
+        let (tx, rx) = oneshot::channel::<Result<(), std::io::Error>>();
+        let pid = std::process::id() as i32;
+        let serve_task = tokio::spawn(async move {
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await;
+            let _ = tx.send(result);
+        });
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = unsafe { kill(pid, SIGTERM) };
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("serve should shut down within 10s")
+            .expect("serve task should send its result");
+        assert!(
+            result.is_ok(),
+            "serve should return Ok after graceful shutdown, got {result:?}"
+        );
+        serve_task.await.expect("serve task should join");
     }
 }
