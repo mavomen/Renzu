@@ -10,6 +10,7 @@
 
 mod compare;
 mod diagnose;
+mod grafana;
 mod loadgen;
 mod overhead;
 mod profile;

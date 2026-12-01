@@ -119,8 +119,11 @@ task marked [BLOCKED] until its dependency is resolved.
   stop, tagged with the run ID and fault name, so every graph shows exactly when
   the fault was active and reports can link to a pre-set time range.
   Files: apps/renzu/src/scenarios/runner.rs, apps/renzu/src/report.rs.
-  Status: NOT IMPLEMENTED — runner.rs contains no Grafana annotations API calls.
-  cc944e2 attribution removed (cc944e2 does not touch runner.rs or report.rs).
+  Status: IN_PROGRESS — new `apps/renzu/src/grafana.rs` calls the Grafana
+  annotations API (create at fault start, close at fault stop) with best-effort
+  failure semantics; `runner.rs` and `loadgen.rs` wired to create/close
+  annotations around `enable_fault`/`disable_fault`; `.env.example` gains
+  `RENZU_GRAFANA_USER`/`RENZU_GRAFANA_PASSWORD`.
 
 - [ ] **H-04: Config layering.**
   Typed config struct; precedence defaults < file < env < CLI; validated at

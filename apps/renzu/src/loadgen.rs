@@ -9,6 +9,7 @@
 //! interrupted (Ctrl+C) mid-test, fault cleanup is not guaranteed — this is a
 //! known limitation.
 
+use crate::grafana;
 use crate::scenarios::default_registry;
 use crate::scenarios::runner;
 use hdrhistogram::Histogram;
@@ -341,6 +342,25 @@ pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, Lo
         )));
     }
 
+    let grafana_base = grafana::grafana_base_url();
+
+    // Annotate the experiment window in Grafana (best-effort; failures are
+    // warnings, never errors).
+    let annotation_id = match grafana::create_annotation(
+        &client,
+        &grafana_base,
+        &config.scenario,
+        scenario.fault.label(),
+    )
+    .await
+    {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!("failed to create Grafana annotation: {e}");
+            None
+        }
+    };
+
     // Enable the scenario's fault (if any), then always clean up. The TTL is a
     // dead-man's switch: it outlives the planned workload but cannot pin a
     // fault open if this process crashes before cleanup.
@@ -353,6 +373,13 @@ pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, Lo
     let generate_result = generate_load(&client, config).await;
 
     let disable_result = runner::disable_fault(&client, scenario).await;
+
+    // Close the annotation (best-effort).
+    if let Some(id) = &annotation_id {
+        if let Err(e) = grafana::close_annotation(&client, &grafana_base, id).await {
+            tracing::warn!("failed to close Grafana annotation: {e}");
+        }
+    }
 
     let mut result = match generate_result {
         Ok(result) => result,
