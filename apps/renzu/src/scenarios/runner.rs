@@ -5,6 +5,7 @@
 //! (bound to 127.0.0.1) and are always cleaned up, even if the scenario
 //! fails.
 
+use crate::grafana;
 use crate::scenarios::{default_registry, FaultType, Scenario, ScenarioResult};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::Client;
@@ -100,11 +101,38 @@ pub async fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
+    let grafana_base = grafana::grafana_base_url();
+
+    // Annotate the experiment window in Grafana (best-effort; failures are
+    // warnings, never errors). For baseline scenarios this spans the whole
+    // run; for fault scenarios it spans the enabled-fault window.
+    let annotation_id = match grafana::create_annotation(
+        &client,
+        &grafana_base,
+        &scenario.name,
+        scenario.fault.label(),
+    )
+    .await
+    {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!("failed to create Grafana annotation: {e}");
+            None
+        }
+    };
+
     // Enable the fault (if any), run, then always clean up.
     let ttl_seconds = fault_ttl_seconds(None)?;
     let enable_result = enable_fault(&client, scenario, ttl_seconds).await;
     let run_result = run_scenario_body(&client, scenario).await;
     let disable_result = disable_fault(&client, scenario).await; // cleanup always runs
+
+    // Close the annotation (best-effort).
+    if let Some(id) = &annotation_id {
+        if let Err(e) = grafana::close_annotation(&client, &grafana_base, id).await {
+            tracing::warn!("failed to close Grafana annotation: {e}");
+        }
+    }
 
     // The collector-down scenario must prove both the fault and its recovery;
     // all other scenarios keep the existing best-effort cleanup semantics.
@@ -397,6 +425,19 @@ async fn delete_fault(client: &Client, path: &str) -> Result<(), String> {
 }
 
 impl FaultType {
+    /// Return a short, lowercase label suitable for use as a Grafana annotation tag.
+    pub fn label(&self) -> &str {
+        match self {
+            FaultType::None => "none",
+            FaultType::DatabaseLatency(_) => "database-latency",
+            FaultType::DownstreamTimeout(_) => "downstream-timeout",
+            FaultType::ControlledError(_) => "controlled-error",
+            FaultType::CascadingFailure => "cascading-failure",
+            FaultType::CollectorUnavailable => "collector-unavailable",
+            FaultType::DatabaseConnectionFailure => "database-connection-failure",
+        }
+    }
+
     /// Return the expected error message for a ControlledError fault.
     fn error_message(&self) -> String {
         match self {
