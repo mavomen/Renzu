@@ -1,8 +1,8 @@
 use axum::{
     extract::{Extension, RawQuery, Request, State},
-    http::header::{AUTHORIZATION, CONTENT_TYPE},
+    http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
     middleware::{self, Next},
-    response::{Json, Response, Result},
+    response::{IntoResponse, Json, Response, Result},
     routing::{get, post},
     Router,
 };
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{info, Span};
@@ -311,12 +312,44 @@ async fn require_fault_token(
     Ok(next.run(request).await)
 }
 
+/// Concurrency-based load shedding: reject new requests with 503 + Retry-After
+/// when in-flight request count exceeds the semaphore limit.
+async fn load_shedding(
+    State(semaphore): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    match semaphore.try_acquire() {
+        Ok(permit) => {
+            let response = next.run(request).await;
+            drop(permit);
+            Ok(response)
+        }
+        Err(_) => {
+            let body = serde_json::json!({
+                "error": "service overloaded",
+                "retry_after_ms": 2000,
+            });
+            let mut response = (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(body),
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
+            Ok(response)
+        }
+    }
+}
+
 pub fn app(
     pool: Arc<db::DbPool>,
     orders_client: reqwest::Client,
     fault_state: Arc<FaultState>,
     telemetry: Telemetry,
     fault_api_token: Option<String>,
+    semaphore: Arc<Semaphore>,
 ) -> Router {
     let fault_api_enabled = fault_api_token.is_some();
     let fault_controller = Arc::new(FaultController::new(fault_state.clone(), telemetry.clone()));
@@ -388,6 +421,7 @@ pub fn app(
                 },
             ),
         )
+        .layer(middleware::from_fn_with_state(semaphore, load_shedding))
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -719,12 +753,18 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("orders client build failed: {e}")))?;
 
     let fault_state = Arc::new(FaultState::default());
+    let max_concurrent: usize = std::env::var("RENZU_MAX_CONCURRENT_REQUESTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
+    let semaphore = Arc::new(Semaphore::new(max_concurrent));
     let app = app(
         pool.clone(),
         orders_client,
         fault_state,
         telemetry,
         config.fault_api_token,
+        semaphore,
     )
     .layer(MetricsLayer::new(metrics));
     info!(address = %addr, "gateway listening");
@@ -752,6 +792,7 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+    use tower::util::ServiceExt;
 
     fn lazy_pool() -> Arc<db::DbPool> {
         Arc::new(
@@ -946,5 +987,100 @@ mod tests {
             "serve should return Ok after graceful shutdown, got {result:?}"
         );
         serve_task.await.expect("serve task should join");
+    }
+
+    #[tokio::test]
+    async fn load_shedding_allows_under_limit() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let app =
+            Router::new()
+                .route("/health", get(health))
+                .layer(middleware::from_fn_with_state(
+                    semaphore.clone(),
+                    load_shedding,
+                ));
+
+        let request = Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .expect("request should build");
+        let response = app.oneshot(request).await.expect("app should respond");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn load_shedding_rejects_over_limit() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let _permit = semaphore.acquire().await.expect("should acquire permit");
+
+        let app =
+            Router::new()
+                .route("/health", get(health))
+                .layer(middleware::from_fn_with_state(
+                    semaphore.clone(),
+                    load_shedding,
+                ));
+
+        let request = Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .expect("request should build");
+        let response = app.oneshot(request).await.expect("app should respond");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .expect("retry-after header should be present"),
+            "2"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body should read");
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).expect("body should parse as JSON");
+        assert_eq!(value["error"], "service overloaded");
+        assert_eq!(value["retry_after_ms"], 2000);
+    }
+
+    #[tokio::test]
+    async fn load_shedding_allows_after_permit_released() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let _permit = semaphore.acquire().await.expect("should acquire permit");
+
+        let app =
+            Router::new()
+                .route("/health", get(health))
+                .layer(middleware::from_fn_with_state(
+                    semaphore.clone(),
+                    load_shedding,
+                ));
+
+        // Over limit: should be rejected.
+        let request = Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .expect("request should build");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("app should respond");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Release the permit: should be allowed again.
+        drop(_permit);
+        let request = Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .expect("request should build");
+        let response = app.oneshot(request).await.expect("app should respond");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 }

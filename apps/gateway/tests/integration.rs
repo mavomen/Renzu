@@ -17,6 +17,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -410,6 +411,7 @@ async fn ready_endpoint_returns_ready() {
         fault_state,
         telemetry,
         Some(FAULT_API_TOKEN.to_string()),
+        Arc::new(Semaphore::new(100)),
     );
     let request = Request::builder()
         .uri("/ready")
@@ -548,6 +550,7 @@ fn router_with_fault_token(
         fault_state,
         telemetry,
         token.map(str::to_string),
+        Arc::new(Semaphore::new(100)),
     )
 }
 

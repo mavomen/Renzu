@@ -16,6 +16,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -68,7 +69,7 @@ fn any_value_to_string(value: &AnyValue) -> String {
 /// Build a router using a caller-owned telemetry handle so the provider stays
 /// alive for the duration of a telemetry assertion.
 fn app_with_telemetry(telemetry: Telemetry) -> Router {
-    orders::server::app(telemetry)
+    orders::server::app(telemetry, Arc::new(Semaphore::new(100)))
 }
 
 #[tokio::test(flavor = "multi_thread")]
