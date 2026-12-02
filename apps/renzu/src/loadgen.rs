@@ -674,8 +674,122 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
+/// Minimal HTTP/1.1 stub server for deterministic loadgen testing.
+///
+/// Binds to an ephemeral port and answers GET requests with configurable
+/// delay and error rate via query parameters or defaults.
+///
+/// Query parameters (per-request, override defaults):
+///   ?delay_ms=N    artificial delay before responding (ms)
+///   ?error_rate=R  probability of a 500 response (0.0-1.0)
+#[cfg(test)]
+mod stub_service {
+    use rand::Rng as _;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    pub struct StubService {
+        pub addr: SocketAddr,
+        delay_ms: Arc<AtomicU64>,
+        error_bps: Arc<AtomicU64>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl StubService {
+        pub async fn new() -> std::io::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let delay_ms = Arc::new(AtomicU64::new(0));
+            let error_bps = Arc::new(AtomicU64::new(0));
+            let (d, e) = (Arc::clone(&delay_ms), Arc::clone(&error_bps));
+            let task = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = match listener.accept().await {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    let delay = d.load(Ordering::Relaxed);
+                    let err_bps = e.load(Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = match stream.read(&mut buf).await {
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (_path, query) = path.split_once('?').unwrap_or((path, ""));
+                        let mut delay = delay;
+                        let mut err_bps = err_bps;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                match k {
+                                    "delay_ms" => {
+                                        if let Ok(d) = v.parse::<u64>() {
+                                            delay = d;
+                                        }
+                                    }
+                                    "error_rate" => {
+                                        if let Ok(r) = v.parse::<f64>() {
+                                            err_bps = (r * 10_000.0) as u64;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if delay > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let is_error =
+                            err_bps > 0 && rand::thread_rng().gen_range(0..10_000) < err_bps;
+                        let final_status = if is_error { 500 } else { 200 };
+                        let body = format!("stub status={}\n", final_status);
+                        let status_text = if final_status == 200 { "OK" } else { "Error" };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            final_status,
+                            status_text,
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            Ok(Self {
+                addr,
+                delay_ms,
+                error_bps,
+                _task: task,
+            })
+        }
+
+        pub fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub fn set_delay_ms(&self, ms: u64) {
+            self.delay_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub fn set_error_rate(&self, rate: f64) {
+            self.error_bps
+                .store((rate * 10_000.0) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::stub_service::StubService;
     use super::*;
 
     fn valid_config() -> LoadTestConfig {
@@ -821,5 +935,48 @@ mod tests {
             crate::CliError::Orchestration(_) => {}
             other => panic!("expected Orchestration, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stub_service_fixed_delay_shown_in_percentiles() {
+        let stub = StubService::new().await.expect("stub service should start");
+        stub.set_delay_ms(50);
+        let mut config = valid_config();
+        config.url = format!("{}/health", stub.url());
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client should build");
+        let result = generate_load(&client, &config)
+            .await
+            .expect("loadgen should run");
+        assert!(result.total > 0, "should have made requests");
+        assert!(
+            result.latency.p50_ms >= 40.0,
+            "p50 should reflect injected delay, got {}",
+            result.latency.p50_ms
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stub_service_error_rate_produces_failures() {
+        let stub = StubService::new().await.expect("stub service should start");
+        stub.set_error_rate(0.5);
+        let mut config = valid_config();
+        config.url = format!("{}/health", stub.url());
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client should build");
+        let result = generate_load(&client, &config)
+            .await
+            .expect("loadgen should run");
+        assert!(result.total > 0, "should have made requests");
+        assert!(
+            result.failed > 0,
+            "should have failures with 50% error rate, got {}/{}",
+            result.failed,
+            result.total
+        );
     }
 }
