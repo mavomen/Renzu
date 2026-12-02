@@ -89,10 +89,10 @@ task marked [BLOCKED] until its dependency is resolved.
   the system slow, which defeats the tool's purpose. Add a self-test stub
   service for deterministic validation.
   Files: apps/renzu/src/loadgen.rs.
-  Status: IN_PROGRESS — loadgen.rs uses tokio::time::interval open-loop (:457), hdrhistogram (:381),
-  record_correct coordinated-omission (:483); fault enable/disable now uses async
-  reqwest::Client (:323-361) instead of reqwest::blocking plus Tokio Runtime.
-  Runner and CLI callers updated to block_on async functions.
+  Status: DONE — async open-loop generator with tokio::time::interval pacing,
+  hdrhistogram record_correct coordinated-omission, async reqwest client,
+  runner/CLI block_on callers; test-only stub service added to loadgen.rs with
+  deterministic percentile and error-rate tests.
 
 - [ ] **H-02: Authenticate /faults/* and add per-fault TTL auto-expiry.**
   Bearer token on the fault-control endpoints, per-fault TTL with automatic
@@ -142,7 +142,7 @@ task marked [BLOCKED] until its dependency is resolved.
   random credentials into a git-ignored .env on first `renzu up`. Add gitleaks
   to CI.
   Files: compose.yaml, .github/workflows/ci.yml, scripts/.
-  Status: IN_PROGRESS — `scripts/generate-env.sh` generates an idempotent,
+  Status: DONE — `scripts/generate-env.sh` generates an idempotent,
   git-ignored `.env` on `renzu up`; `renzu up` invokes it; gitleaks added to CI
   with a scoped allowlist; `*_FILE` convention documented in compose.yaml.
 
@@ -151,10 +151,11 @@ task marked [BLOCKED] until its dependency is resolved.
   down tracer/meter/logger providers with a bounded timeout and closes the DB
   pool. Separate liveness vs readiness.
   Files: apps/*/src/main.rs, apps/*/src/server.rs, apps/*/src/telemetry.rs.
-  Status: IN_PROGRESS — `with_graceful_shutdown` added to `run()` in both
+  Status: DONE — `with_graceful_shutdown` added to `run()` in both
   `apps/gateway/src/server.rs` and `apps/orders/src/server.rs`, with
   `shutdown_signal()` handling SIGTERM/SIGINT and per-module `Mutex`-guarded
   unit tests. `main.rs` already calls `telemetry.shutdown()` after `run()`.
+  Merged to develop via feat/graceful-shutdown.
 
 - [ ] **H-07: Backpressure and limits.**
   Bounded queues everywhere; memory_limiter in the Collector; load-shedding
