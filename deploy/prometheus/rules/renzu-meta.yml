@@ -1,0 +1,76 @@
+groups:
+  - name: renzu_meta
+    rules:
+      # --- Recording rules ---
+
+      # Time since the last successful telemetry export from the OTel Collector.
+      # Used as a dead-man's switch: if this grows large, telemetry is silent.
+      - record: renzu_telemetry_silence_seconds
+        expr: >
+          time() - max_over_time(
+            (max by (job) (otelcol_exporter_sent_spans_sum) > 0)
+            [1m]
+          )
+
+      # Collector exporter queue depth as a ratio of items in queue to capacity.
+      # Higher values indicate backpressure building up in the export path.
+      - record: renzu_exporter_queue_depth_ratio
+        expr: >
+          otelcol_exporter_queue_capacity > 0
+          and on (exporter)
+          otelcol_exporter_queue_size / otelcol_exporter_queue_capacity
+
+      # Whether Prometheus can successfully scrape each Renzu target.
+      # 1 = up, 0 = down.
+      - record: renzu_scrape_up
+        expr: up
+
+      # Rate of ingestion errors across all Collector receivers/exporters.
+      - record: renzu_ingestion_errors_rate
+        expr: >
+          sum(rate(otelcol_exporter_send_failed_spans_total[5m]))
+          + sum(rate(otelcol_exporter_send_failed_log_records_total[5m]))
+          + sum(rate(otelcol_exporter_send_failed_metric_points_total[5m]))
+
+      # --- Alerting rules ---
+
+      # Telemetry silence dead-man's switch: no successful export observed
+      # within 60 seconds (roughly 6 scrape intervals at 10s each).
+      - alert: RenzuTelemetrySilence
+        expr: renzu_telemetry_silence_seconds > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Renzu telemetry silence detected"
+          description: "No successful telemetry export from {{ $labels.job }} for {{ $value | humanizeDuration }} seconds. Check the OTel Collector and service exporters."
+
+      # Exporter queue depth: the Collector export queue is filling up.
+      - alert: RenzuExporterQueueDepth
+        expr: renzu_exporter_queue_depth_ratio > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renzu Collector exporter queue depth high"
+          description: 'Exporter {{ $labels.exporter }} queue is {{ $value | printf "%.0%%" }} full. Telemetry may be dropped under load.'
+
+      # Scrape failure: Prometheus cannot reach a Renzu target.
+      - alert: RenzuScrapeFailure
+        expr: renzu_scrape_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Renzu scrape target down"
+          description: "Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}. Service may be unhealthy or unreachable."
+
+      # Ingestion errors: the Collector is failing to export telemetry.
+      - alert: RenzuIngestionError
+        expr: renzu_ingestion_errors_rate > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renzu ingestion errors detected"
+          description: 'The OTel Collector is failing to export telemetry at a rate of {{ $value | printf "%.2f" }} errors/second. Check exporter endpoints and network connectivity.'

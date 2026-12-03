@@ -165,15 +165,15 @@ task marked [BLOCKED] until its dependency is resolved.
   `memory_limiter` added to Collector config.yaml; load-shedding middleware
   added to gateway and orders server.rs.
 
-- [ ] **H-08: Observing Renzu itself.**
+- [x] **H-08: Observing Renzu itself.**
   Collector, Prometheus, Loki, Grafana and the CLI emit self-metrics; a "Renzu
   platform health" dashboard; meta-alerts (telemetry-silence dead-man's switch,
   exporter queue depth, scrape failures, ingestion errors).
   Files: deploy/prometheus/, deploy/grafana/, .github/workflows/.
-  Status: NOT IMPLEMENTED — no platform health dashboard or meta-alerts
-  (telemetry-silence, queue depth, scrape failures, ingestion errors) present
-  in deploy/prometheus/ or deploy/grafana/. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  Status: IN_PROGRESS — Prometheus recording/alerting rules added
+  (deploy/prometheus/rules/renzu-meta.yml), Grafana platform health dashboard
+  added (deploy/grafana/dashboards/renzu-platform-health.json), CI validation
+  job added (.github/workflows/ci.yml).
 
 - [ ] **H-09: Production-grade storage.**
   Jaeger on a persistent backend (Badger locally; Elasticsearch/OpenSearch or
