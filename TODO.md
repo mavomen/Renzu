@@ -279,7 +279,7 @@ task marked [BLOCKED] until its dependency is resolved.
   grafana/tempo:2.6.0; Collector config.yaml targets tempo:4318. cc944e2
   attribution removed (cc944e2 predates or is unrelated to ADR-0006).
 
-- [ ] **P-07: Loki resilience and redaction.**
+- [x] **P-07: Loki resilience and redaction.**
   Persistent sending_queue with file_storage; retry_on_failure with bounded
   backoff; alert on otelcol_exporter_send_failed_log_records; redaction in the
   SDK first and the Collector transform/redaction processor as a backstop.
@@ -288,10 +288,19 @@ task marked [BLOCKED] until its dependency is resolved.
   structured metadata (Loki's OTLP ingestion stores it queryably without
   indexing).
   Files: deploy/otel-collector/config.yaml, deploy/loki/, tests/e2e/.
-  Status: PARTIAL — Loki provisioned + collector logs pipeline exists
-  (config.yaml:56-59). BUT no sending_queue/file_storage, no redaction
-  processor, no E2E secret-in-Loki test. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  Status: DONE — `deploy/otel-collector/config.yaml` now adds a `filestorage`
+  extension (`/var/lib/otelcol/data`, volume `otelcol_data` mounted in
+  `compose.yaml`), `sending_queue { storage: file }` plus
+  `retry_on_failure { max_interval: 120s }` on the Loki exporter, and a
+  `transform/redact` processor in the logs pipeline that redacts `password`,
+  `token`, `secret`, `api_key`, `Authorization`, and `Cookie` attributes to
+  `[REDACTED]`; `deploy/prometheus/rules/renzu-meta.yml` gains the
+  `RenzuLokiSendFailed` alert on
+  `otelcol_exporter_send_failed_log_records`; `apps/renzu/tests/e2e_loki_redaction.rs`
+  (gated behind `RENZU_E2E=1`) sends a fake secret through the collector and
+  asserts it never appears in Loki while a safe attribute remains visible.
+  SDK-first redaction via `Redacted<T>` already exists in both
+  `apps/gateway/src/telemetry.rs` and `apps/orders/src/telemetry.rs`.
 
 - [ ] **P-08: Additional DevOps integrations.**
   Mature, low-risk: cadvisor + node-exporter (resource/overhead analysis and

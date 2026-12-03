@@ -62,6 +62,8 @@ services:
       - "127.0.0.1:4318:4318"   # OTLP HTTP receiver
       - "127.0.0.1:9464:9464"   # Prometheus-format metrics endpoint (scraped by Prometheus)
       - "127.0.0.1:13133:13133" # Health check endpoint
+    volumes:
+      - otelcol_data:/var/lib/otelcol/data
     deploy:
       resources:
         limits:
@@ -246,3 +248,4 @@ volumes:
   postgres_data:
   loki_data:
   tempo_data:
+  otelcol_data:
