@@ -25,6 +25,8 @@ sqlx = { workspace = true }
 reqwest = { workspace = true }
 console-subscriber = { version = "0.1", optional = true }
 opentelemetry-appender-tracing = { workspace = true }
+opentelemetry-prometheus = { workspace = true }
+prometheus = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }

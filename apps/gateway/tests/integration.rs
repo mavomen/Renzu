@@ -412,6 +412,7 @@ async fn ready_endpoint_returns_ready() {
         telemetry,
         Some(FAULT_API_TOKEN.to_string()),
         Arc::new(Semaphore::new(100)),
+        None,
     );
     let request = Request::builder()
         .uri("/ready")
@@ -551,6 +552,7 @@ fn router_with_fault_token(
         telemetry,
         token.map(str::to_string),
         Arc::new(Semaphore::new(100)),
+        None,
     )
 }
 

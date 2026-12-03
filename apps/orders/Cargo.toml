@@ -21,6 +21,8 @@ opentelemetry-otlp = { workspace = true }
 opentelemetry-http = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 opentelemetry-appender-tracing = { workspace = true }
+opentelemetry-prometheus = { workspace = true }
+prometheus = { workspace = true }
 console-subscriber = { version = "0.1", optional = true }
 tower = { workspace = true }
 
