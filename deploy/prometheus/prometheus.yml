@@ -6,6 +6,9 @@ global:
   scrape_interval: 10s
   evaluation_interval: 10s
 
+rule_files:
+  - "rules/renzu-meta.yml"
+
 scrape_configs:
   - job_name: "otel-collector"
     # The collector runs on the Docker network; use the service name so

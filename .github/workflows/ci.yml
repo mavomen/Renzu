@@ -50,6 +50,34 @@ jobs:
         with:
           config: .gitleaks.toml
 
+  # Validate observability infrastructure config: Prometheus config + rules,
+  # and Grafana dashboard JSON. Never blocks the `checks` job.
+  config-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Prometheus config syntax
+        run: |
+          if command -v promtool >/dev/null 2>&1; then
+            promtool check config deploy/prometheus/prometheus.yml
+          else
+            python3 -c "import yaml,sys; yaml.safe_load(open('deploy/prometheus/prometheus.yml')); print('prometheus.yml parses')"
+          fi
+
+      - name: Validate Prometheus alerting/recording rules
+        run: |
+          if command -v promtool >/dev/null 2>&1; then
+            for f in deploy/prometheus/rules/*.yml; do promtool check rules "$f"; done
+          else
+            python3 -c "import yaml,sys; yaml.safe_load(open('deploy/prometheus/rules/renzu-meta.yml')); print('rules parse as YAML')"
+          fi
+
+      - name: Validate Grafana dashboard JSON
+        run: |
+          for f in deploy/grafana/dashboards/*.json; do python3 -m json.tool "$f" >/dev/null && echo "$f valid JSON"; done
+
   # Fast lane on pushes and PRs; full suite on nightly and manual dispatch.
   # Keep the check name stable because it is required by branch protection.
   e2e:
