@@ -131,6 +131,18 @@ mod tests {
             telemetry_references: vec![],
             warnings: vec![],
             schema_version: 1,
+            slo_availability_met: if total == 0 {
+                false
+            } else {
+                successful as f64 / total as f64 >= 0.99
+            },
+            slo_latency_met: p95_ms <= 500.0,
+            slo_availability_budget_remaining: if total == 0 {
+                0.0
+            } else {
+                0.99 - successful as f64 / total as f64
+            },
+            slo_latency_budget_remaining: 500.0 - p95_ms,
         }
     }
 

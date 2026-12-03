@@ -81,6 +81,18 @@ pub struct RunReport {
     pub telemetry_references: Vec<String>,
     pub warnings: Vec<String>,
     pub schema_version: u32,
+    /// SLO compliance: availability met target (default 0.99).
+    #[serde(default)]
+    pub slo_availability_met: bool,
+    /// SLO compliance: latency p95 met target (default 500ms).
+    #[serde(default)]
+    pub slo_latency_met: bool,
+    /// Availability error-budget remaining (target − observed, default target 0.99).
+    #[serde(default)]
+    pub slo_availability_budget_remaining: f64,
+    /// Latency error-budget remaining (target − observed, default target 500ms).
+    #[serde(default)]
+    pub slo_latency_budget_remaining: f64,
 }
 
 /// Current wall-clock time as an RFC 3339 UTC string (`2026-11-01T16:31:56Z`).
@@ -192,6 +204,23 @@ pub fn build_report(
     if result.telemetry_references.is_empty() {
         warnings.push("missing telemetry: trace IDs are not collected in F-018".to_string());
     }
+    // SLO compliance against default targets (0.99 availability, 500ms latency p95).
+    let total = result.total;
+    let insufficient_data = total == 0;
+    let (slo_availability_met, slo_availability_budget_remaining) = if insufficient_data {
+        (false, 0.0)
+    } else {
+        let availability = result.successful as f64 / total as f64;
+        (availability >= 0.99, 0.99 - availability)
+    };
+    let (slo_latency_met, slo_latency_budget_remaining) = if insufficient_data {
+        (false, 0.0)
+    } else {
+        (
+            result.latency.p95_ms <= 500.0,
+            500.0 - result.latency.p95_ms,
+        )
+    };
     RunReport {
         run_id: run_id.to_string(),
         scenario,
@@ -205,6 +234,10 @@ pub fn build_report(
         telemetry_references: result.telemetry_references.clone(),
         warnings,
         schema_version: REPORT_SCHEMA_VERSION,
+        slo_availability_met,
+        slo_latency_met,
+        slo_availability_budget_remaining,
+        slo_latency_budget_remaining,
     }
 }
 
