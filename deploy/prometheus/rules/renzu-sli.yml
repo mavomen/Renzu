@@ -1,0 +1,39 @@
+groups:
+  - name: renzu_sli
+    rules:
+      # --- SLI recording rules (F-021 / P-02) ---
+      #
+      # Computes service-level availability, latency p95, and request rate
+      # from the OTel metrics exported by the gateway (apps/gateway/src/metrics.rs).
+      #
+      # These rules run in Prometheus (scraping otel-collector:9464) and
+      # complement the offline `renzu sli` CLI which computes SLIs from saved
+      # RunReport files. Recording rules use a fixed 5m window; the CLI retains
+      # configurable windows for offline computation.
+      #
+      # Labels preserved: service.name. Labels http.method and http.status_code
+      # are aggregated away to keep SLIs service-level (low-cardinality).
+
+      # Availability SLI: 1 - (error_rate / total_rate) as a fraction in [0, 1].
+      # Errors are requests with status code >= 400 (per metrics.rs definition).
+      - record: renzu_sli_availability
+        expr: >
+          1 - (
+            sum(rate(renzu_http_request_errors_total[5m])) by (service.name)
+            /
+            sum(rate(renzu_http_requests_total[5m])) by (service.name)
+          )
+
+      # Latency p95 SLI: p95 request duration in seconds.
+      - record: renzu_sli_latency_p95_seconds
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le, service.name) (
+              rate(renzu_http_request_duration_seconds_bucket[5m])
+            )
+          )
+
+      # Request rate SLI: requests per second.
+      - record: renzu_sli_request_rate
+        expr: >
+          sum(rate(renzu_http_requests_total[5m])) by (service.name)
