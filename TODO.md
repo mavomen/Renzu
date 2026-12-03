@@ -260,12 +260,12 @@ task marked [BLOCKED] until its dependency is resolved.
   telemetry on/off/sampled). Publish methodology and raw data. This is exactly
   the kind of published benchmark that builds credibility.
   Files: docs/profiling.md, docs/FEATURES.md, tests/.
-  Status: IN_PROGRESS — `renzu measure-overhead` CLI exists (lib.rs) with
-  overhead.rs unit tests passing (/proc CPU/RSS delta). `RENZU_TELEMETRY_ENABLED`
-  toggle added to gateway telemetry (disables OTLP export + MetricsLayer when
-  `"false"`). `--pid` flag and `measured_pid`/`telemetry_on` fields added to
-  `OverheadResult` for service-side measurement. docs/profiling.md gains F-026
-  section; docs/FEATURES.md F-026 status updated to IN_PROGRESS.
+  Status: DONE — `renzu measure-overhead` CLI exists (lib.rs) with overhead.rs
+  unit tests passing (/proc CPU/RSS delta). `RENZU_TELEMETRY_ENABLED` toggle
+  added to gateway telemetry (disables OTLP export + MetricsLayer when `"false"`).
+  `--pid` flag and `measured_pid`/`telemetry_on` fields added to `OverheadResult`
+  for service-side measurement. docs/profiling.md gains F-026 section;
+  docs/FEATURES.md F-026 status updated to DONE.
 
 - [x] **P-05: Prometheus and Grafana deep integration.**
   OTel semantic-convention naming; direct scraping alongside OTLP (restore the

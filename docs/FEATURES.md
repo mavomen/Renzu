@@ -788,7 +788,7 @@ Dependencies: F-018.
 ### F-026: Resource and Telemetry Overhead Analysis
 
 **Priority:** P2
-**Status:** `IN_PROGRESS`
+**Status:** `DONE`
 
 Scope:
 - Measure application behavior with instrumentation enabled and disabled where practical.
