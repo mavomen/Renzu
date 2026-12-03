@@ -176,10 +176,20 @@ task marked [BLOCKED] until its dependency is resolved.
   platform health" dashboard; meta-alerts (telemetry-silence dead-man's switch,
   exporter queue depth, scrape failures, ingestion errors).
   Files: deploy/prometheus/, deploy/grafana/, .github/workflows/.
-  Status: IN_PROGRESS — Prometheus recording/alerting rules added
-  (deploy/prometheus/rules/renzu-meta.yml), Grafana platform health dashboard
-  added (deploy/grafana/dashboards/renzu-platform-health.json), CI validation
-  job added (.github/workflows/ci.yml).
+  Status: DONE — `deploy/prometheus/rules/renzu-meta.yml` defines recording rules
+  (`renzu_telemetry_silence_seconds`, `renzu_exporter_queue_depth_ratio`,
+  `renzu_scrape_up`, `renzu_ingestion_errors_rate`) and alerting rules
+  (`RenzuTelemetrySilence`, `RenzuExporterQueueDepth`, `RenzuScrapeFailure`,
+  `RenzuIngestionError`), plus `RenzuLokiSendFailed` added by P-07.
+  `deploy/grafana/dashboards/renzu-platform-health.json` provides the platform
+  health dashboard (5 panels: telemetry silence, queue depth, scrape up,
+  ingestion errors, memory limiter drops), provisioned via
+  `deploy/grafana/provisioning/dashboards/dashboard.yml` watching
+  `/etc/grafana/dashboards`. `deploy/prometheus/prometheus.yml` references
+  `rules/renzu-meta.yml` in `rule_files`. `.github/workflows/ci.yml`
+  `config-validate` job validates Prometheus config, rules, and Grafana dashboard
+  JSON. The Collector, Prometheus, Loki, and Grafana are all scrape targets; the
+  `renzu` CLI emits self-metrics via OTLP to the Collector.
 
 - [ ] **H-09: Production-grade storage.**
   Jaeger on a persistent backend (Badger locally; Elasticsearch/OpenSearch or
