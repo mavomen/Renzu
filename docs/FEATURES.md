@@ -786,7 +786,7 @@ Dependencies: F-018.
 ### F-026: Resource and Telemetry Overhead Analysis
 
 **Priority:** P2
-**Status:** `PARTIAL`
+**Status:** `IN_PROGRESS`
 
 Scope:
 - Measure application behavior with instrumentation enabled and disabled where practical.
@@ -803,8 +803,11 @@ Implementation: `renzu measure-overhead <scenario>` measures process CPU time
 (user/system) and memory RSS before and after a load test run via `/proc`
 (Linux-only), reporting resource deltas alongside throughput and error rate.
 Output is human-readable by default with `--json` for machine parsing.
-Telemetry on/off comparison and sampling/batching evaluation are documented as
-future work requiring a service-side telemetry toggle.
+The `--pid` flag measures an external process (e.g. a running gateway) instead
+of the CLI. The `RENZU_TELEMETRY_ENABLED` env var (default `"true"`) disables
+all OTLP telemetry export in the gateway when set to `"false"`, enabling
+telemetry on/off overhead comparison by running measure-overhead against a
+gateway started with telemetry on, then again with telemetry off.
 
 Dependencies: F-019, F-020.
 

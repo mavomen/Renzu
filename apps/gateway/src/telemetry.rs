@@ -169,6 +169,7 @@ struct TelemetryInner {
     log_export_failures: Arc<AtomicU64>,
     collector_down: Arc<AtomicBool>,
     shutdown_done: AtomicBool,
+    enabled: bool,
     /// Guard for the thread-level tracing dispatcher default, used when the
     /// process-wide global default is already installed (e.g. in tests where
     /// multiple tests each call Telemetry::init).
@@ -221,6 +222,11 @@ impl Telemetry {
         self.log_export_failures() == 0
     }
 
+    /// Returns true if telemetry is enabled (OTLP export and metrics layer active).
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled
+    }
+
     /// Build a handle with preset failure counters for tests.
     #[doc(hidden)]
     pub fn with_counters(span_failures: u64, log_failures: u64) -> Self {
@@ -232,6 +238,7 @@ impl Telemetry {
                 log_export_failures: Arc::new(AtomicU64::new(log_failures)),
                 collector_down: Arc::new(AtomicBool::new(false)),
                 shutdown_done: AtomicBool::new(false),
+                enabled: true,
                 _dispatch_guard: None,
             }),
         }
@@ -355,6 +362,25 @@ impl Telemetry {
     /// OpenTelemetry log bridge layer are installed as the global tracing
     /// subscriber using `log_level`. Export failures are logged, never fatal.
     pub fn init(log_level: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let telemetry_enabled = std::env::var("RENZU_TELEMETRY_ENABLED")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(true);
+
+        if !telemetry_enabled {
+            return Ok(Self {
+                inner: Arc::new(TelemetryInner {
+                    provider: SdkTracerProvider::builder().build(),
+                    logger_provider: SdkLoggerProvider::builder().build(),
+                    export_failures: Arc::new(AtomicU64::new(0)),
+                    log_export_failures: Arc::new(AtomicU64::new(0)),
+                    collector_down: Arc::new(AtomicBool::new(false)),
+                    shutdown_done: AtomicBool::new(false),
+                    enabled: false,
+                    _dispatch_guard: None,
+                }),
+            });
+        }
+
         // Extract inbound and inject outbound W3C Trace Context so spans from
         // both services join one trace when a request crosses the boundary.
         opentelemetry::global::set_text_map_propagator(
@@ -470,6 +496,7 @@ impl Telemetry {
                 log_export_failures,
                 collector_down,
                 shutdown_done: AtomicBool::new(false),
+                enabled: true,
                 _dispatch_guard,
             }),
         })

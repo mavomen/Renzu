@@ -54,6 +54,10 @@ pub struct OverheadResult {
     pub concurrency: Option<u64>,
     /// Target URL.
     pub url: String,
+    /// PID of the measured process (`None` means `/proc/self`, i.e. the CLI).
+    pub measured_pid: Option<u32>,
+    /// Whether telemetry was enabled during this measurement.
+    pub telemetry_on: bool,
     /// CPU user-time delta in seconds (after - before).
     pub cpu_user_delta_seconds: f64,
     /// CPU system-time delta in seconds (after - before).
@@ -74,11 +78,21 @@ pub struct OverheadResult {
 
 /// Read the current process resource usage from `/proc`.
 ///
-/// Returns an error if `/proc/self/stat` or `/proc/self/status` cannot be
-/// read or parsed.
-pub fn read_resource_sample() -> io::Result<ResourceSample> {
-    let stat = fs::read_to_string("/proc/self/stat")?;
-    let status = fs::read_to_string("/proc/self/status")?;
+/// When `pid` is `Some`, reads `/proc/<pid>/stat` and `/proc/<pid>/status`.
+/// When `pid` is `None`, reads `/proc/self/stat` and `/proc/self/status`
+/// (i.e. the CLI process itself).
+///
+/// Returns an error if the relevant `/proc` files cannot be read or parsed.
+pub fn read_resource_sample(pid: Option<u32>) -> io::Result<ResourceSample> {
+    let (stat_path, status_path) = match pid {
+        Some(pid) => (format!("/proc/{pid}/stat"), format!("/proc/{pid}/status")),
+        None => (
+            "/proc/self/stat".to_string(),
+            "/proc/self/status".to_string(),
+        ),
+    };
+    let stat = fs::read_to_string(&stat_path)?;
+    let status = fs::read_to_string(&status_path)?;
 
     let cpu = parse_proc_stat_cpu(&stat)?;
     let vm_rss = parse_proc_status_vmrss(&status)?;
@@ -169,16 +183,23 @@ fn now_epoch_secs() -> f64 {
 
 /// Measure resource overhead for a load test run.
 ///
-/// Samples `/proc/self/stat` and `/proc/self/status` before and after
-/// executing the load test, then computes deltas.
+/// Samples `/proc/self/stat` and `/proc/self/status` (or `/proc/<pid>/...`
+/// when `measured_pid` is `Some`) before and after executing the load test,
+/// then computes deltas.
+///
+/// `telemetry_on` records whether telemetry was enabled for the measured
+/// process; it is used to compare overhead between telemetry-on and
+/// telemetry-off runs.
 pub fn measure_overhead(
     scenario: &str,
     duration_secs: u64,
     rate: Option<u64>,
     concurrency: Option<u64>,
     url: &str,
+    measured_pid: Option<u32>,
+    telemetry_on: bool,
 ) -> io::Result<OverheadResult> {
-    let before = read_resource_sample()?;
+    let before = read_resource_sample(measured_pid)?;
 
     let workload = match (rate, concurrency) {
         (Some(rps), None) => Workload::Rate { rps },
@@ -203,7 +224,7 @@ pub fn measure_overhead(
         .block_on(run_load_test(&config))
         .map_err(|e| io::Error::other(format!("load test failed: {e}")))?;
 
-    let after = read_resource_sample()?;
+    let after = read_resource_sample(measured_pid)?;
 
     let total = result.total;
     let failed = result.failed;
@@ -219,6 +240,8 @@ pub fn measure_overhead(
         rate_rps: rate,
         concurrency,
         url: url.to_string(),
+        measured_pid,
+        telemetry_on,
         cpu_user_delta_seconds: after.cpu_user_seconds - before.cpu_user_seconds,
         cpu_system_delta_seconds: after.cpu_system_seconds - before.cpu_system_seconds,
         vm_rss_delta_kb: after.vm_rss_kb as i64 - before.vm_rss_kb as i64,
@@ -299,5 +322,30 @@ mod tests {
         let failed: u64 = 5;
         let error_rate = failed as f64 / total as f64 * 100.0;
         assert_eq!(error_rate, 5.0);
+    }
+
+    #[test]
+    fn read_resource_sample_none_uses_proc_self() {
+        let sample = read_resource_sample(None).expect("should read /proc/self");
+        assert!(sample.cpu_user_seconds >= 0.0);
+        assert!(sample.cpu_system_seconds >= 0.0);
+        assert!(sample.vm_rss_kb > 0);
+        assert!(sample.timestamp_secs > 0.0);
+    }
+
+    #[test]
+    fn read_resource_sample_some_uses_proc_pid() {
+        let pid = std::process::id();
+        let sample = read_resource_sample(Some(pid)).expect("should read /proc/<pid>");
+        assert!(sample.cpu_user_seconds >= 0.0);
+        assert!(sample.cpu_system_seconds >= 0.0);
+        assert!(sample.vm_rss_kb > 0);
+        assert!(sample.timestamp_secs > 0.0);
+    }
+
+    #[test]
+    fn read_resource_sample_invalid_pid_fails() {
+        let err = read_resource_sample(Some(99999999)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }
