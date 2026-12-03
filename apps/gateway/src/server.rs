@@ -8,6 +8,7 @@ use axum::{
 };
 use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry_http::HeaderExtractor;
+use prometheus::{Encoder as _, TextEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -350,15 +351,25 @@ pub fn app(
     telemetry: Telemetry,
     fault_api_token: Option<String>,
     semaphore: Arc<Semaphore>,
+    metrics_registry: Option<prometheus::Registry>,
 ) -> Router {
     let fault_api_enabled = fault_api_token.is_some();
     let fault_controller = Arc::new(FaultController::new(fault_state.clone(), telemetry.clone()));
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/", get(root))
         .route("/db/health", get(db_health))
         .route("/order/:id", get(order_forward));
+
+    // Direct Prometheus scrape endpoint for the gateway's own metrics. The
+    // registry is fed by the opentelemetry-prometheus exporter that reads from
+    // the same SdkMeterProvider as the OTLP export.
+    if let Some(registry) = metrics_registry {
+        router = router
+            .route("/metrics", get(metrics_handler))
+            .layer(Extension(registry));
+    }
 
     // Fault controls are opt-in. Without a configured token the routes are
     // never registered, so callers receive 404 rather than an open API.
@@ -501,6 +512,28 @@ async fn root(Extension(fault_api_enabled): Extension<FaultApiEnabled>) -> Json<
         "fault_api_enabled": fault_api_enabled.enabled,
         "endpoints": endpoints,
     }))
+}
+
+/// Serve the Prometheus text exposition format for direct scraping.
+///
+/// The registry is fed by the `opentelemetry-prometheus` exporter that reads
+/// from the same `SdkMeterProvider` as the OTLP export, so scraped values
+/// match the exported ones.
+async fn metrics_handler(
+    Extension(registry): Extension<prometheus::Registry>,
+) -> Result<Response, AppError> {
+    let encoder = TextEncoder::new();
+    let metric_families = registry.gather();
+    let mut buf = Vec::new();
+    encoder
+        .encode(&metric_families, &mut buf)
+        .map_err(|e| AppError::Internal(format!("failed to encode metrics: {e}")))?;
+    let body = String::from_utf8(buf)
+        .map_err(|e| AppError::Internal(format!("metrics encoding is not utf-8: {e}")))?;
+    Response::builder()
+        .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+        .body(axum::body::Body::from(body))
+        .map_err(|e| AppError::Internal(format!("failed to build metrics response: {e}")))
 }
 
 async fn db_health(
@@ -748,6 +781,9 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
         None
     };
     let metrics_handle = metrics.clone();
+    // The Prometheus registry is needed before `metrics` is moved into the
+    // MetricsLayer, so clone it out while both handles are still available.
+    let metrics_registry = metrics.as_ref().map(|m| m.prometheus_registry());
     let pool = Arc::new(
         db::init_db(&config.database_url)
             .await
@@ -772,6 +808,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
         telemetry,
         config.fault_api_token,
         semaphore,
+        metrics_registry,
     );
     if metrics_enabled {
         app_builder = app_builder.layer(MetricsLayer::new(metrics.expect("metrics enabled")));

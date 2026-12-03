@@ -246,14 +246,17 @@ task marked [BLOCKED] until its dependency is resolved.
 
 - [ ] **P-05: Prometheus and Grafana deep integration.**
   OTel semantic-convention naming; direct scraping alongside OTLP (restore the
-  `up` probe for components that matter); recording rules for rate/error
-  ratio/latency; alerting rules including telemetry-silence and exporter-failure
-  alerts; SLO recording via sloth/pyrra; exemplar storage; Grafana annotations
-  (H-03) and log-to-trace/trace-to-metrics drill-downs.
-  Files: deploy/prometheus/, deploy/grafana/.
-  Status: PARTIAL — Prometheus + Grafana provisioned in compose.yaml; dashboards
-  dir exists. Recording/alerting rules, sloth/pyrra, exemplars not verified.
-  cc944e2 attribution removed (cc944e2 does not touch these files).
+  `up` probe for components that matter); Grafana deep-integration dashboard with
+  Tempo trace drill-down; sloth/pyrra evaluated and deferred via ADR-0008;
+  exemplar storage noted as not YAML-configurable in Prometheus v2.53.2.
+  Files: deploy/prometheus/, deploy/grafana/, docs/decisions/0008-sli-slo-tooling.md.
+  Status: IN_PROGRESS — gateway and orders expose `/metrics` (gateway keeps
+  legacy `renzu_http_*` names plus OTel `http.server.*` names; orders adds the
+  semantic metrics from scratch), Prometheus scrapes gateway:8080/metrics and
+  orders:8081/metrics, `deploy/grafana/dashboards/renzu-deep-integration.json`
+  added, ADR-0008 records the sloth/pyrra deferral. Recording/alerting rules and
+  alerts (telemetry-silence, exporter-failure) remain pre-existing
+  `renzu-sli.yml`/`renzu-slo.yml`; H-08 covers those.
 
 - [ ] **P-06: Jaeger / Tempo decision and hardening.**
   Decide before investing in Jaeger storage tuning: stay on Jaeger (persistent

@@ -69,7 +69,7 @@ fn any_value_to_string(value: &AnyValue) -> String {
 /// Build a router using a caller-owned telemetry handle so the provider stays
 /// alive for the duration of a telemetry assertion.
 fn app_with_telemetry(telemetry: Telemetry) -> Router {
-    orders::server::app(telemetry, Arc::new(Semaphore::new(100)))
+    orders::server::app(telemetry, Arc::new(Semaphore::new(100)), None)
 }
 
 #[tokio::test(flavor = "multi_thread")]

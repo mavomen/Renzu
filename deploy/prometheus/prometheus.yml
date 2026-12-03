@@ -1,10 +1,14 @@
 # Prometheus configuration for F-010 metrics dashboards.
 # Scrapes the OpenTelemetry Collectors Prometheus-format metrics endpoint
-# (exposed on port 9464) to collect gateway metrics exported via OTLP.
+# (exposed on port 9464) to collect gateway metrics exported via OTLP, plus
+# direct scrape jobs for the gateway and orders services to restore the `up`
+# probe for components that matter (ADR-0002 metrics path).
 
 global:
   scrape_interval: 10s
   evaluation_interval: 10s
+  external_labels:
+    monitor: renzu
 
 rule_files:
   - "rules/renzu-meta.yml"
@@ -18,4 +22,17 @@ scrape_configs:
     static_configs:
       - targets: ["otel-collector:9464"]
     # Honor the Collectors own timestamps where available.
+    honor_timestamps: true
+  - job_name: "gateway"
+    # Direct scrape of the gateway's /metrics endpoint on the Docker network.
+    static_configs:
+      - targets: ["gateway:8080"]
+    metrics_path: "/metrics"
+    honor_timestamps: true
+  - job_name: "orders"
+    # Direct scrape of the orders service's /metrics endpoint on the Docker
+    # network.
+    static_configs:
+      - targets: ["orders:8081"]
+    metrics_path: "/metrics"
     honor_timestamps: true

@@ -1,0 +1,129 @@
+{
+  "id": null,
+  "uid": "renzu-deep-integration",
+  "title": "Renzu Deep Integration",
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Gateway HTTP Request Rate",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "rate(renzu_http_requests_total[1m])",
+          "legendFormat": "{{http.method}} {{http.status_code}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 2,
+      "title": "Gateway HTTP Error Rate",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "rate(renzu_http_request_errors_total[1m])",
+          "legendFormat": "{{http.method}} {{http.status_code}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 3,
+      "title": "Gateway HTTP Request Duration (p95)",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(renzu_http_request_duration_seconds_bucket[1m]))",
+          "legendFormat": "{{http.method}} {{http.status_code}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 8
+      }
+    },
+    {
+      "id": 4,
+      "title": "Orders HTTP Request Duration (p95)",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(http_server_duration_bucket[1m]))",
+          "legendFormat": "{{http.method}} {{http.status_code}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 5,
+      "title": "Orders Request Body Size Rate",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "rate(http_server_request_size[1m])",
+          "legendFormat": "{{http.method}} {{http.status_code}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 6,
+      "title": "Drill down to Tempo traces",
+      "type": "text",
+      "datasource": "Prometheus",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 24,
+        "h": 4
+      },
+      "options": {
+        "content": "# Trace drill-down\n\nOpen [Tempo Explore](explore?left=[%22now-1h%22,%22now%22,%22Tempo%22,%7B%7D]) to investigate traces by trace ID.\n\nApplication OTLP log lines carry the native trace ID as `traceid`; the Loki datasource provisions a log-to-trace derived field (see `deploy/grafana/provisioning/datasources/datasource.yml`) for linking Loki log lines to Tempo traces.\n\nNote: exemplar storage is not YAML-configurable in Prometheus v2.53.2, so histogram exemplars (trace IDs) are not exposed via the Prometheus scrape endpoint. Trace correlation relies on the Loki `traceid` derived field and Tempo Explore instead.",
+        "mode": "markdown"
+      }
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": []
+}

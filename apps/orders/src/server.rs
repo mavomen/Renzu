@@ -1,12 +1,13 @@
 use axum::extract::{Extension, Path, Request, State};
-use axum::http::header::RETRY_AFTER;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{IntoResponse, Json, Response, Result};
 use axum::routing::get;
 use axum::Router;
 use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry_http::HeaderExtractor;
+use prometheus::{Encoder as _, TextEncoder};
 use serde::Serialize;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -18,6 +19,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::config::Config;
 use crate::error::AppError;
+use crate::metrics::MetricsLayer;
 use crate::telemetry::Telemetry;
 use tower_http::trace::TraceLayer;
 
@@ -62,12 +64,25 @@ async fn load_shedding(
     }
 }
 
-pub fn app(telemetry: Telemetry, semaphore: Arc<Semaphore>) -> Router {
-    Router::new()
+pub fn app(
+    telemetry: Telemetry,
+    semaphore: Arc<Semaphore>,
+    metrics_registry: Option<prometheus::Registry>,
+) -> Router {
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/", get(root))
-        .route("/order/:id", get(order))
+        .route("/order/:id", get(order));
+
+    // Direct Prometheus scrape endpoint for the orders service's own metrics.
+    if let Some(registry) = metrics_registry {
+        router = router
+            .route("/metrics", get(metrics_handler))
+            .layer(Extension(registry));
+    }
+
+    router
         .layer(Extension(telemetry))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
@@ -117,8 +132,26 @@ async fn root() -> Json<serde_json::Value> {
     Json(json!({
         "service": "orders",
         "version": env!("CARGO_PKG_VERSION"),
-        "endpoints": ["/", "/health", "/ready", "/order/:id"],
+        "endpoints": ["/", "/health", "/ready", "/order/:id", "/metrics"],
     }))
+}
+
+/// Serve the Prometheus text exposition format for direct scraping.
+async fn metrics_handler(
+    Extension(registry): Extension<prometheus::Registry>,
+) -> Result<Response, AppError> {
+    let encoder = TextEncoder::new();
+    let metric_families = registry.gather();
+    let mut buf = Vec::new();
+    encoder
+        .encode(&metric_families, &mut buf)
+        .map_err(|e| AppError::Internal(format!("failed to encode metrics: {e}")))?;
+    let body = String::from_utf8(buf)
+        .map_err(|e| AppError::Internal(format!("metrics encoding is not utf-8: {e}")))?;
+    Response::builder()
+        .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+        .body(axum::body::Body::from(body))
+        .map_err(|e| AppError::Internal(format!("failed to build metrics response: {e}")))
 }
 
 #[instrument(name = "GET /order/:id", skip_all, fields(http.method = "GET", http.route = "/order/:id"))]
@@ -140,16 +173,22 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         AppError::Internal(format!("failed to bind to {}: {e}", config.bind_addr()))
     })?;
+    let metrics = crate::metrics::Metrics::init()
+        .map_err(|e| AppError::Internal(format!("metrics init error: {e}")))?;
+    let metrics_registry = metrics.prometheus_registry();
     let max_concurrent: usize = std::env::var("RENZU_MAX_CONCURRENT_REQUESTS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(100);
     let semaphore = Arc::new(Semaphore::new(max_concurrent));
-    let app = app(telemetry, semaphore);
+    let mut app_builder = app(telemetry, semaphore, Some(metrics_registry));
+    app_builder = app_builder.layer(MetricsLayer::new(metrics.clone()));
+    let app = app_builder;
     info!(address = %addr, "orders service listening");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
+    let _ = metrics.shutdown();
     result.map_err(|e| AppError::Internal(format!("server error: {e}")))?;
     Ok(())
 }
