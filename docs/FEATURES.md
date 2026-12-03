@@ -667,7 +667,7 @@ Dependencies: F-010, F-018.
 ### F-022: SLO and Error-Budget Reporting
 
 **Priority:** P1
-**Status:** `PARTIAL`
+**Status:** `DONE`
 
 Scope:
 - Define configurable SLO targets.
