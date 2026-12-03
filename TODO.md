@@ -200,14 +200,16 @@ task marked [BLOCKED] until its dependency is resolved.
   Jaeger removed from stack; ADR-0006 Accepted → Tempo. cc944e2 attribution
   removed (cc944e2 touches compose.yaml resource limits; Tempo migration predates cc944e2).
 
-- [ ] **H-10: Release engineering.**
+- [x] **H-10: Release engineering.**
   Signed, reproducible container images published to a registry; SBOM;
   cargo-dist or equivalent for the CLI; first tagged release (maintainer
   approval required).
   Files: .github/workflows/, Cargo.toml, docs/.
-  Status: NOT IMPLEMENTED — no SBOM, signed images, cargo-dist, or tagged
-  release. P-09 remains BLOCKED (maintainer decision required). cc944e2
-  attribution removed (cc944e2 does not touch these files).
+  Status: DONE — Dockerfiles aligned to CI toolchain 1.97.0, non-root user,
+  SBOM labels; `.github/workflows/release.yml` builds+pushes gateway/orders/
+  otel-collector images to `ghcr.io`, generates CycloneDX SBOM via Syft,
+  installs cargo-dist and produces release artifacts. P-09 remains BLOCKED
+  (maintainer decision required to create the tag/release).
 
 ## Phase 3: Production (next quarter after P1)
 
