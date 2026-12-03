@@ -244,6 +244,72 @@ services:
       retries: 3
       start_period: 15s
 
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: renzu-alertmanager
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"   # Alertmanager API
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: "128m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.50.0
+    container_name: renzu-cadvisor
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8082:8080"   # cadvisor metrics
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    command:
+      - "-docker_only"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: "256m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: renzu-node-exporter
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9100:9100"   # node-exporter metrics
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: "128m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9100/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
 volumes:
   postgres_data:
   loki_data:
