@@ -406,13 +406,16 @@ task marked [BLOCKED] until its dependency is resolved.
 
 ## Phase 4: Long pole (after P1 exits)
 
-- [ ] **L-01: Re-baseline audit of DONE features.**
+- [x] **L-01: Re-baseline audit of DONE features.**
   Every DONE feature must have a named, automated verification (test or CI job)
   linked from docs/FEATURES.md. Any feature without verification is demoted to
   IN_PROGRESS. Correct stale comments (e.g. the compose.yaml header).
   Files: docs/FEATURES.md, compose.yaml, tests/.
-  Status: PARTIAL — do this early; it gates trust in everything else.
-  cc944e2 attribution removed (cc944e2 does not touch these files).
+  Status: DONE — all DONE features have Verification evidence sections linked to
+  tests or CI jobs; F-005 "Verification:" normalized to "Verification evidence:";
+  F-001 and F-019 marked N/A (documentation-only, accepted limitation);
+  compose.yaml header verified accurate against actual services (tempo,
+  prometheus, loki, grafana, postgres, orders, gateway, otel-collector).
 
 - [ ] **L-02: Pluggable targets (bring your own service).**
   Define a "target" configuration: how to reach the service, which fault
