@@ -40,19 +40,23 @@ exporters:
 
 processors:
   batch:
+  memory_limiter:
+    limit_mib: 512
+    spike_limit_mib: 256
+    check_interval: 1s
 
 service:
   extensions: [health_check]
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter]
       exporters: [otlphttp]
     metrics:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter]
       exporters: [prometheus]
     logs:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter]
       exporters: [loki]

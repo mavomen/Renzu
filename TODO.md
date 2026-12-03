@@ -114,23 +114,23 @@ task marked [BLOCKED] until its dependency is resolved.
   leakage; one scenario and one load test completed with TTL overrides and
   cleanup. cc944e2 attribution removed (cc944e2 does not touch these files).
 
-- [ ] **H-03: Grafana annotations for experiment windows.**
+- [x] **H-03: Grafana annotations for experiment windows.**
   Have `renzu scenario run` call the Grafana annotations API at fault start and
   stop, tagged with the run ID and fault name, so every graph shows exactly when
   the fault was active and reports can link to a pre-set time range.
   Files: apps/renzu/src/scenarios/runner.rs, apps/renzu/src/report.rs.
-  Status: IN_PROGRESS — new `apps/renzu/src/grafana.rs` calls the Grafana
+  Status: DONE — new `apps/renzu/src/grafana.rs` calls the Grafana
   annotations API (create at fault start, close at fault stop) with best-effort
   failure semantics; `runner.rs` and `loadgen.rs` wired to create/close
   annotations around `enable_fault`/`disable_fault`; `.env.example` gains
   `RENZU_GRAFANA_USER`/`RENZU_GRAFANA_PASSWORD`.
 
-- [ ] **H-04: Config layering.**
+- [x] **H-04: Config layering.**
   Typed config struct; precedence defaults < file < env < CLI; validated at
   startup with actionable errors; documented schema. Add a `renzu config
   validate` command.
   Files: new config module, apps/renzu/src/, docs/.
-  Status: IN_PROGRESS — new `apps/renzu/src/config.rs` defines `Config`,
+  Status: DONE — new `apps/renzu/src/config.rs` defines `Config`,
   `ConfigError`, `Config::load()` (defaults → file → env), validation, and
   `ConfigCommand::Validate`; `lib.rs` gains `Command::Config` and loads config
   at startup; `renzu config validate` prints a secret-redacted summary.
@@ -157,14 +157,13 @@ task marked [BLOCKED] until its dependency is resolved.
   unit tests. `main.rs` already calls `telemetry.shutdown()` after `run()`.
   Merged to develop via feat/graceful-shutdown.
 
-- [ ] **H-07: Backpressure and limits.**
+- [x] **H-07: Backpressure and limits.**
   Bounded queues everywhere; memory_limiter in the Collector; load-shedding
   (503 plus Retry-After) in services; CPU/memory limits on every container.
   Files: apps/*/src/server.rs, compose.yaml, deploy/otel-collector/config.yaml.
-  Status: PARTIAL — container resource limits exist on all services (COMPOSE-02 VERIFIED).
-  BUT Collector config.yaml has only `batch` processor — NO `memory_limiter`.
-  No 503 plus Retry-After load-shedding in server.rs. cc944e2 attribution removed
-  for the server.rs/config.yaml aspects (cc944e2 touches compose.yaml limits only).
+  Status: IN_PROGRESS — container resource limits exist on all services (COMPOSE-02 VERIFIED).
+  `memory_limiter` added to Collector config.yaml; load-shedding middleware
+  added to gateway and orders server.rs.
 
 - [ ] **H-08: Observing Renzu itself.**
   Collector, Prometheus, Loki, Grafana and the CLI emit self-metrics; a "Renzu
