@@ -226,14 +226,19 @@ task marked [BLOCKED] until its dependency is resolved.
   alerts, (2) per-experiment "budget consumed" in reports. Part 2 is the
   differentiator.
   Files: docs/FEATURES.md, deploy/prometheus/rules/, apps/renzu/src/report.rs.
-  Status: IN_PROGRESS — Prometheus recording rules added
+  Status: DONE — Prometheus recording rules added
   (deploy/prometheus/rules/renzu-slo.yml) computing renzu_slo_availability_met,
   renzu_slo_latency_met, renzu_slo_availability_budget_remaining,
   renzu_slo_latency_budget_remaining, plus burn-rate alerts
   (RenzuSLOAvailabilityFastBurn/SlowBurn, RenzuSLOLatencyFastBurn/SlowBurn).
+  `renzu slo <run-id>` CLI subcommand (`apps/renzu/src/slo.rs`) computes SLOs
+  from saved RunReport files with default targets 0.99 availability / 500ms
+  latency, overridable via `--availability-target`/`--latency-target-ms`, with
+  8 unit tests covering met/partial/zero/custom-target/over-budget cases.
   RunReport gains 4 SLO fields (slo_availability_met, slo_latency_met,
   slo_availability_budget_remaining, slo_latency_budget_remaining) computed at
-  report generation using default targets (0.99 / 500ms).
+  report generation using default targets (0.99 / 500ms). P-04 remains BLOCKED
+  on F-019 (Profiling) being IN_PROGRESS.
 
 - [x] **P-04: F-026 (Resource and telemetry overhead analysis).**
   Measure instrumentation and Collector overhead (CPU, memory, latency delta with
