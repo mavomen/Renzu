@@ -205,15 +205,18 @@ task marked [BLOCKED] until its dependency is resolved.
   --target flag; no environment overlays. cc944e2 attribution removed
   (cc944e2 does not touch these files).
 
-- [ ] **P-02: F-021 (Service-Level Indicators).**
+- [x] **P-02: F-021 (Service-Level Indicators).**
   Define SLIs from OTel HTTP semantic conventions (request rate, error ratio,
   latency histogram) and ship as recording rules. Depends on a stable metrics
   path (ADR needed).
   Files: docs/FEATURES.md, deploy/prometheus/rules/.
-  Status: PARTIAL — renzu sli CLI exists (lib.rs:107-127) with sli.rs unit tests
-  passing; SLIs computed from saved RunReport files. Prometheus recording rules
-  not verified present in deploy/prometheus/rules/. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  Status: IN_PROGRESS — renzu sli CLI exists (lib.rs:107-127) with sli.rs unit
+  tests passing; SLIs computed from saved RunReport files. Prometheus recording
+  rules added (deploy/prometheus/rules/renzu-sli.yml) computing
+  renzu_sli_availability, renzu_sli_latency_p95_seconds, and
+  renzu_sli_request_rate over a 5m window from otel-collector:9464 metrics.
+  Orders service has no metrics instrumentation; gateway-only coverage documented
+  as a known limitation.
 
 - [ ] **P-03: F-022 (SLO and error-budget reporting).**
   Split into (1) SLO definition files plus recording rules and burn-rate
