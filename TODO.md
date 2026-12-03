@@ -252,19 +252,21 @@ task marked [BLOCKED] until its dependency is resolved.
   `OverheadResult` for service-side measurement. docs/profiling.md gains F-026
   section; docs/FEATURES.md F-026 status updated to IN_PROGRESS.
 
-- [ ] **P-05: Prometheus and Grafana deep integration.**
+- [x] **P-05: Prometheus and Grafana deep integration.**
   OTel semantic-convention naming; direct scraping alongside OTLP (restore the
   `up` probe for components that matter); Grafana deep-integration dashboard with
   Tempo trace drill-down; sloth/pyrra evaluated and deferred via ADR-0008;
   exemplar storage noted as not YAML-configurable in Prometheus v2.53.2.
   Files: deploy/prometheus/, deploy/grafana/, docs/decisions/0008-sli-slo-tooling.md.
-  Status: IN_PROGRESS — gateway and orders expose `/metrics` (gateway keeps
-  legacy `renzu_http_*` names plus OTel `http.server.*` names; orders adds the
+  Status: DONE — gateway and orders expose `/metrics` (gateway keeps legacy
+  `renzu_http_*` names plus OTel `http.server.*` names; orders adds the
   semantic metrics from scratch), Prometheus scrapes gateway:8080/metrics and
-  orders:8081/metrics, `deploy/grafana/dashboards/renzu-deep-integration.json`
-  added, ADR-0008 records the sloth/pyrra deferral. Recording/alerting rules and
-  alerts (telemetry-silence, exporter-failure) remain pre-existing
-  `renzu-sli.yml`/`renzu-slo.yml`; H-08 covers those.
+  orders:8081/metrics producing the `up` probe,
+  `deploy/grafana/dashboards/renzu-deep-integration.json` added with Tempo
+  drill-down panel documenting the exemplar-storage limitation, ADR-0008 records
+  the sloth/pyrra deferral, and recording/alerting rules
+  (`renzu-sli.yml`, `renzu-slo.yml`, `renzu-meta.yml`) are referenced in
+  `prometheus.yml`. P-04 remains BLOCKED on F-019 (Profiling) being IN_PROGRESS.
 
 - [ ] **P-06: Jaeger / Tempo decision and hardening.**
   Decide before investing in Jaeger storage tuning: stay on Jaeger (persistent
