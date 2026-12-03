@@ -210,13 +210,16 @@ task marked [BLOCKED] until its dependency is resolved.
   latency histogram) and ship as recording rules. Depends on a stable metrics
   path (ADR needed).
   Files: docs/FEATURES.md, deploy/prometheus/rules/.
-  Status: IN_PROGRESS — renzu sli CLI exists (lib.rs:107-127) with sli.rs unit
+  Status: DONE — renzu sli CLI exists (lib.rs:107-127) with sli.rs unit
   tests passing; SLIs computed from saved RunReport files. Prometheus recording
   rules added (deploy/prometheus/rules/renzu-sli.yml) computing
   renzu_sli_availability, renzu_sli_latency_p95_seconds, and
-  renzu_sli_request_rate over a 5m window from otel-collector:9464 metrics.
-  Orders service has no metrics instrumentation; gateway-only coverage documented
-  as a known limitation.
+  renzu_sli_request_rate over a 5m window for the gateway, plus
+  renzu_sli_orders_latency_p95_seconds and renzu_sli_orders_request_rate for
+  the orders service (using OTel semantic-convention metric names now scraped
+  via the P-05 scrape jobs). Orders availability SLI not yet computable from
+  Prometheus metrics alone (orders emits no requests_total/request_errors_total
+  counters); documented as a known limitation in renzu-sli.yml.
 
 - [x] **P-03: F-022 (SLO and error-budget reporting).**
   Split into (1) SLO definition files plus recording rules and burn-rate
