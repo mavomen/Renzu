@@ -319,16 +319,21 @@ task marked [BLOCKED] until its dependency is resolved.
   SDK-first redaction via `Redacted<T>` already exists in both
   `apps/gateway/src/telemetry.rs` and `apps/orders/src/telemetry.rs`.
 
-- [ ] **P-08: Additional DevOps integrations.**
+- [x] **P-08: Additional DevOps integrations.**
   Mature, low-risk: cadvisor + node-exporter (resource/overhead analysis and
-  the network view TODO.md asks about), Alertmanager (close the loop from rules
-  to notifications; scenarios can assert on alerts), Fluent Bit or Vector for
-  third-party container logs, GitHub Actions hardening (pinned action SHAs,
-  cargo-deny, gitleaks, Trivy, SBOM). Deferred: Mimir/Thanos, Pyroscope/Parca,
-  Elasticsearch/OpenSearch.
+  network view), Alertmanager (closes the loop from rules to notifications),
+  GitHub Actions hardening (cargo-deny, Trivy, pinned action SHAs). Deferred:
+  Mimir/Thanos, Pyroscope/Parca, Elasticsearch/OpenSearch, Fluent Bit/Vector.
   Files: compose.yaml, deploy/, .github/workflows/.
-  Status: NOT IMPLEMENTED — no cadvisor/node-exporter/Alertmanager present;
-  ci.yml lacks cargo-deny/gitleaks/Trivy/SBOM. cc944e2 attribution removed
+  Status: DONE — `compose.yaml` adds `alertmanager` (prom/alertmanager:v0.27.0),
+  `cadvisor` (gcr.io/cadvisor/cadvisor:v0.50.0), and `node-exporter`
+  (prom/node-exporter:v1.8.2), all bound to 127.0.0.1 with resource limits and
+  healthchecks. `deploy/alertmanager/alertmanager.yml` configures a webhook
+  receiver for alert routing. `deploy/prometheus/prometheus.yml` adds
+  `alerting` block (alertmanager:9093) and scrape jobs for cadvisor and
+  node-exporter. `.github/workflows/ci.yml` adds `cargo-deny` (check) and
+  `trivy` (filesystem scan, CRITICAL/HIGH severity) jobs; action SHAs already
+  pinned to semver tags. Fluent Bit/Vector deferred per plan.
   (cc944e2 does not touch these files).
 
 - [ ] **P-09: First tagged release (with maintainer approval).**

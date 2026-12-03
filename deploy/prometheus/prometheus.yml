@@ -10,6 +10,12 @@ global:
   external_labels:
     monitor: renzu
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          - "alertmanager:9093"
+
 rule_files:
   - "rules/renzu-meta.yml"
   - "rules/renzu-sli.yml"
@@ -35,4 +41,12 @@ scrape_configs:
     static_configs:
       - targets: ["orders:8081"]
     metrics_path: "/metrics"
+    honor_timestamps: true
+  - job_name: "cadvisor"
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    honor_timestamps: true
+  - job_name: "node-exporter"
+    static_configs:
+      - targets: ["node-exporter:9100"]
     honor_timestamps: true
