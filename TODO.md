@@ -161,9 +161,15 @@ task marked [BLOCKED] until its dependency is resolved.
   Bounded queues everywhere; memory_limiter in the Collector; load-shedding
   (503 plus Retry-After) in services; CPU/memory limits on every container.
   Files: apps/*/src/server.rs, compose.yaml, deploy/otel-collector/config.yaml.
-  Status: IN_PROGRESS — container resource limits exist on all services (COMPOSE-02 VERIFIED).
-  `memory_limiter` added to Collector config.yaml; load-shedding middleware
-  added to gateway and orders server.rs.
+  Status: DONE — container resource limits exist on all services (COMPOSE-02
+  VERIFIED). `memory_limiter` added to Collector config.yaml; `batch` processor
+  now has explicit `send_batch_max_size: 512` and `timeout: 5s` for bounded
+  batching; Loki exporter `sending_queue { queue_capacity: 10000, storage:
+  file }` plus `retry_on_failure { max_interval: 120s }` (P-07). Load-shedding
+  middleware (503 + Retry-After) added to gateway and orders server.rs, wired
+  via `Semaphore` sized from `RENZU_MAX_CONCURRENT_REQUESTS` (default 100).
+  Unit tests in both services cover allow-under-limit, reject-over-limit, and
+  allow-after-permit-released.
 
 - [x] **H-08: Observing Renzu itself.**
   Collector, Prometheus, Loki, Grafana and the CLI emit self-metrics; a "Renzu
