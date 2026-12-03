@@ -9,6 +9,7 @@ global:
 rule_files:
   - "rules/renzu-meta.yml"
   - "rules/renzu-sli.yml"
+  - "rules/renzu-slo.yml"
 
 scrape_configs:
   - job_name: "otel-collector"

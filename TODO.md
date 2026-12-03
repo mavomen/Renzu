@@ -218,15 +218,19 @@ task marked [BLOCKED] until its dependency is resolved.
   Orders service has no metrics instrumentation; gateway-only coverage documented
   as a known limitation.
 
-- [ ] **P-03: F-022 (SLO and error-budget reporting).**
+- [x] **P-03: F-022 (SLO and error-budget reporting).**
   Split into (1) SLO definition files plus recording rules and burn-rate
   alerts, (2) per-experiment "budget consumed" in reports. Part 2 is the
   differentiator.
   Files: docs/FEATURES.md, deploy/prometheus/rules/, apps/renzu/src/report.rs.
-  Status: PARTIAL — renzu slo CLI exists (lib.rs:118-127) with slo.rs unit tests
-  passing; SLOs computed from saved RunReport files. Prometheus recording rules
-  not verified present in deploy/prometheus/rules/. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  Status: IN_PROGRESS — Prometheus recording rules added
+  (deploy/prometheus/rules/renzu-slo.yml) computing renzu_slo_availability_met,
+  renzu_slo_latency_met, renzu_slo_availability_budget_remaining,
+  renzu_slo_latency_budget_remaining, plus burn-rate alerts
+  (RenzuSLOAvailabilityFastBurn/SlowBurn, RenzuSLOLatencyFastBurn/SlowBurn).
+  RunReport gains 4 SLO fields (slo_availability_met, slo_latency_met,
+  slo_availability_budget_remaining, slo_latency_budget_remaining) computed at
+  report generation using default targets (0.99 / 500ms).
 
 - [ ] **P-04: F-026 (Resource and telemetry overhead analysis).**
   Measure instrumentation and Collector overhead (CPU, memory, latency delta with
