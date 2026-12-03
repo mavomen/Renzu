@@ -74,3 +74,13 @@ groups:
         annotations:
           summary: "Renzu ingestion errors detected"
           description: 'The OTel Collector is failing to export telemetry at a rate of {{ $value | printf "%.2f" }} errors/second. Check exporter endpoints and network connectivity.'
+
+      # Loki exporter send failures: the Collector is failing to push log records to Loki.
+      - alert: RenzuLokiSendFailed
+        expr: sum(rate(otelcol_exporter_send_failed_log_records_total[5m])) by (exporter) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renzu Loki exporter send failures"
+          description: 'The OTel Collector is failing to send log records to Loki at a rate of {{ $value | printf "%.2f" }} records/second on exporter {{ $labels.exporter }}. Check Loki availability and the sending queue.'
