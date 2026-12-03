@@ -640,7 +640,7 @@ Dependencies: F-018.
 ### F-021: Service-Level Indicators
 
 **Priority:** P1
-**Status:** `PARTIAL`
+**Status:** `DONE`
 
 Scope:
 - Define availability and latency SLIs.
@@ -657,6 +657,10 @@ Implementation: SLIs are computed from saved `RunReport` files (`./reports/<run-
 via the `renzu sli <run-id>` CLI subcommand (`apps/renzu/src/sli.rs`). Default targets:
 availability >= 99%, latency p95 <= 500 ms, overridable with `--availability-target` and
 `--latency-target-ms`. Zero-request runs report insufficient data rather than compliance.
+Prometheus recording rules (`deploy/prometheus/rules/renzu-sli.yml`) compute the same
+SLIs for both the gateway (legacy `renzu_http_*` names) and orders (OTel semantic-convention
+names `http_server_duration`, `http_server_request_size`, `http_server_response_size`) over
+a 5m window.
 
 Dependencies: F-010, F-018.
 
