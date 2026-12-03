@@ -738,8 +738,15 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         AppError::Internal(format!("failed to bind to {}: {e}", config.bind_addr()))
     })?;
-    let metrics = crate::metrics::Metrics::init()
-        .map_err(|e| AppError::Internal(format!("metrics init error: {e}")))?;
+    let metrics_enabled = telemetry.is_enabled();
+    let metrics = if metrics_enabled {
+        Some(
+            crate::metrics::Metrics::init()
+                .map_err(|e| AppError::Internal(format!("metrics init error: {e}")))?,
+        )
+    } else {
+        None
+    };
     let metrics_handle = metrics.clone();
     let pool = Arc::new(
         db::init_db(&config.database_url)
@@ -758,20 +765,25 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(100);
     let semaphore = Arc::new(Semaphore::new(max_concurrent));
-    let app = app(
+    let mut app_builder = app(
         pool.clone(),
         orders_client,
         fault_state,
         telemetry,
         config.fault_api_token,
         semaphore,
-    )
-    .layer(MetricsLayer::new(metrics));
+    );
+    if metrics_enabled {
+        app_builder = app_builder.layer(MetricsLayer::new(metrics.expect("metrics enabled")));
+    }
+    let app = app_builder;
     info!(address = %addr, "gateway listening");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
-    let _ = metrics_handle.shutdown();
+    if let Some(metrics_handle) = metrics_handle {
+        let _ = metrics_handle.shutdown();
+    }
     pool.close().await;
     result.map_err(|e| AppError::Internal(format!("server error: {e}")))?;
     Ok(())

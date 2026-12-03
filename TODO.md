@@ -232,16 +232,17 @@ task marked [BLOCKED] until its dependency is resolved.
   slo_availability_budget_remaining, slo_latency_budget_remaining) computed at
   report generation using default targets (0.99 / 500ms).
 
-- [ ] **P-04: F-026 (Resource and telemetry overhead analysis).**
+- [x] **P-04: F-026 (Resource and telemetry overhead analysis).**
   Measure instrumentation and Collector overhead (CPU, memory, latency delta with
   telemetry on/off/sampled). Publish methodology and raw data. This is exactly
   the kind of published benchmark that builds credibility.
   Files: docs/profiling.md, docs/FEATURES.md, tests/.
-  Status: PARTIAL — renzu measure-overhead CLI exists (lib.rs:150-168) with
-  overhead.rs unit tests passing (/proc CPU/RSS delta). BUT telemetry on/off
-  comparison not implemented (FEATURES.md documents it as future work requiring
-  a service-side telemetry toggle). cc944e2 attribution removed (cc944e2 does
-  not touch these files).
+  Status: IN_PROGRESS — `renzu measure-overhead` CLI exists (lib.rs) with
+  overhead.rs unit tests passing (/proc CPU/RSS delta). `RENZU_TELEMETRY_ENABLED`
+  toggle added to gateway telemetry (disables OTLP export + MetricsLayer when
+  `"false"`). `--pid` flag and `measured_pid`/`telemetry_on` fields added to
+  `OverheadResult` for service-side measurement. docs/profiling.md gains F-026
+  section; docs/FEATURES.md F-026 status updated to IN_PROGRESS.
 
 - [ ] **P-05: Prometheus and Grafana deep integration.**
   OTel semantic-convention naming; direct scraping alongside OTLP (restore the

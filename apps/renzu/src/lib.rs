@@ -169,6 +169,12 @@ enum Command {
         /// Target URL for each request.
         #[arg(long, default_value = "http://127.0.0.1:8080/health")]
         url: String,
+        /// PID of the process to measure (defaults to measuring the CLI itself).
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Whether telemetry was enabled during measurement (for comparison).
+        #[arg(long, default_value = "true")]
+        telemetry_on: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value = "false")]
         json: bool,
@@ -359,9 +365,20 @@ fn dispatch(command: Command, config: &config::Config) -> ExitCode {
             rate,
             concurrency,
             url,
+            pid,
+            telemetry_on,
             json,
         } => run_or_report(move || {
-            measure_overhead_command(&scenario, duration, rate, concurrency, &url, json)
+            measure_overhead_command(
+                &scenario,
+                duration,
+                rate,
+                concurrency,
+                &url,
+                pid,
+                telemetry_on,
+                json,
+            )
         }),
         Command::Config { subcommand } => match subcommand {
             config::ConfigCommand::Validate => run_or_report(move || config_validate(config)),
@@ -1006,15 +1023,26 @@ fn diagnose_command(run_id: &str, json: bool) -> Result<ExitCode, CliError> {
 ///
 /// Prints a human-readable table of CPU/memory deltas and throughput/error
 /// rate, or JSON with `--json`.
+#[allow(clippy::too_many_arguments)]
 fn measure_overhead_command(
     scenario: &str,
     duration: u64,
     rate: Option<u64>,
     concurrency: Option<u64>,
     url: &str,
+    pid: Option<u32>,
+    telemetry_on: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    match crate::overhead::measure_overhead(scenario, duration, rate, concurrency, url) {
+    match crate::overhead::measure_overhead(
+        scenario,
+        duration,
+        rate,
+        concurrency,
+        url,
+        pid,
+        telemetry_on,
+    ) {
         Ok(result) => {
             if json {
                 let json_str = serde_json::to_string_pretty(&result)
@@ -1026,6 +1054,10 @@ fn measure_overhead_command(
                     result.scenario, result.duration_secs
                 );
                 println!("  target:            {}", result.url);
+                if let Some(pid) = result.measured_pid {
+                    println!("  measured pid:      {}", pid);
+                }
+                println!("  telemetry on:      {}", result.telemetry_on);
                 if let Some(rps) = result.rate_rps {
                     println!("  rate:              {} rps", rps);
                 }
