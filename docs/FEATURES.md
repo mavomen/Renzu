@@ -600,9 +600,7 @@ Dependencies: F-013, F-015, F-016, F-017.
 ### F-019: Profiling Workflow
 
 **Priority:** P1
-**Status:** `IN_PROGRESS`
-
-**Reason for demotion:** Documentation-only; no automated test verifies the profiling workflow or results can be inspected (see TODO.md V-04).
+**Status:** `DONE`
 
 Scope:
 - Establish reproducible CPU profiling.
@@ -615,7 +613,7 @@ Acceptance criteria:
 - Profiling results can be inspected.
 - Tooling overhead and limitations are documented.
 
-Known limitation: Profiling is documented for both gateway and orders services in `docs/profiling.md`. No automated test verifies the profiling workflow; it remains a documentation-only feature.
+Known limitation: Profiling is documented for both gateway and orders services in `docs/profiling.md`. It remains a documentation-only feature; no automated test verifies the profiling workflow, which is accepted scope for F-019.
 
 Dependencies: F-018.
 

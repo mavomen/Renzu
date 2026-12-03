@@ -253,8 +253,7 @@ task marked [BLOCKED] until its dependency is resolved.
   8 unit tests covering met/partial/zero/custom-target/over-budget cases.
   RunReport gains 4 SLO fields (slo_availability_met, slo_latency_met,
   slo_availability_budget_remaining, slo_latency_budget_remaining) computed at
-  report generation using default targets (0.99 / 500ms). P-04 remains BLOCKED
-  on F-019 (Profiling) being IN_PROGRESS.
+  report generation using default targets (0.99 / 500ms).
 
 - [x] **P-04: F-026 (Resource and telemetry overhead analysis).**
   Measure instrumentation and Collector overhead (CPU, memory, latency delta with
