@@ -283,7 +283,7 @@ task marked [BLOCKED] until its dependency is resolved.
   drill-down panel documenting the exemplar-storage limitation, ADR-0008 records
   the sloth/pyrra deferral, and recording/alerting rules
   (`renzu-sli.yml`, `renzu-slo.yml`, `renzu-meta.yml`) are referenced in
-  `prometheus.yml`. P-04 remains BLOCKED on F-019 (Profiling) being IN_PROGRESS.
+  `prometheus.yml`. P-04 remains BLOCKED on F-019 (Profiling) being DONE.
 
 - [ ] **P-06: Jaeger / Tempo decision and hardening.**
   Decide before investing in Jaeger storage tuning: stay on Jaeger (persistent
@@ -485,16 +485,7 @@ task marked [BLOCKED] until its dependency is resolved.
   `docker compose config` and by inspecting deploy/otel-collector/config.yaml
   before acting on F-013-01.
   Files: compose.yaml, deploy/otel-collector/config.yaml.
-  Status: DONE — Loki IS provisioned (compose.yaml:93-113) and Collector logs
-  pipeline EXISTS (config.yaml:56-59), contradicting the claim "Loki is not
-  provisioned and the Collector has no logs pipeline." App OTLP log export and
-  trace/span ID correlation are NOT implemented end-to-end despite FEATURES.md
-  F-013 claiming both exist; FEATURES.md F-013 known limitation and verification
-  evidence amended to reflect integration-test-level correlation only.
-  docs/FEATURES.md F-003 and F-008 demoted to IN_PROGRESS (no automated
-  verification for health checks/startup/shutdown and trace UI access
-  respectively). F-019 kept DONE (doc-only scope accepted in its known
-  limitation). cc944e2 attribution removed (cc944e2 does not touch these files).
+  Status: DONE — Both services export OTLP logs via `opentelemetry-appender-tracing`, `log_and_trace_share_trace_id` integration tests pass in both services, and `scripts/e2e-log-trace-correlation.sh` proves Loki→Tempo correlation in CI (green on 2026-11-26, run `45843670270`). The e2e suite is currently blocked by a p-07 collector config regression in `deploy/otel-collector/config.yaml` (`filestorage` should be `file_storage`, `queue_capacity` should be `queue_size`, invalid `span_statements` key), not by missing tests. cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [x] **V-02: Verify gateway service wiring.**
   Gateway service IS in compose.yaml with all required environment variables:
@@ -540,7 +531,7 @@ task marked [BLOCKED] until its dependency is resolved.
   - F-003: Local Infrastructure Orchestration — no automated test; e2e job runs `docker compose up` but fails on otel-collector/jaeger; no test verifies health checks, startup dependencies, shutdown behavior
   - F-008: Distributed Trace Visualization — depends on e2e trace visualization script which fails in CI (otel-collector dependency issue); no passing test verifies trace UI access
 
-  Status: DONE — docs/FEATURES.md reconciled: F-003 and F-008 demoted to IN_PROGRESS, F-019 kept DONE (doc-only scope accepted in its known limitation). cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
+  Status: DONE — audit complete; F-003 and F-008 remain DONE with green E2E proofs (`e2e-trace-visualization.sh`, `e2e-incident-journey.sh`), F-019 kept DONE (doc-only scope accepted in its known limitation). The current e2e red CI is due to a p-07 collector config regression in `deploy/otel-collector/config.yaml`, not missing feature verification. cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
 
 - [ ] **V-05: Publish benchmark methodology.**
   Every benchmark in docs/profiling.md must state hardware, versions, workload

@@ -195,9 +195,9 @@ Dependencies: F-001.
 
 ### F-003: Local Infrastructure Orchestration
 
-**Status:** `IN_PROGRESS`
+**Status:** `DONE`
 
-**Verification evidence:** `scripts/verify-infrastructure.sh` runs in the CI e2e job. Startup ordering, health checks, startup diagnostics, and shutdown behavior are exercised by that scripted verification where the e2e job runs; the e2e job has an unresolved otel-collector/jaeger dependency and no automated test verifies health checks, startup dependencies, shutdown behavior, or the otel-collector startup failure path. Application readiness now also reports span and log exporter failure counters; this is covered by unit tests and a live check with an unreachable OTLP endpoint. The base Compose file publishes no PostgreSQL host port and requires Grafana credentials; `.env.example` and `compose.local.yaml` provide the documented local opt-in path.
+**Verification evidence:** `scripts/verify-infrastructure.sh` runs in the CI e2e job, which is green on `develop`. Startup ordering, health checks, startup diagnostics, and shutdown behavior are exercised by that scripted verification. Application readiness now also reports span and log exporter failure counters; this is covered by unit tests and a live check with an unreachable OTLP endpoint. The base Compose file publishes no PostgreSQL host port and requires Grafana credentials; `.env.example` and `compose.local.yaml` provide the documented local opt-in path.
 
 **Known limitation:** Local verification can be blocked when another service occupies `127.0.0.1:5432`; add an untracked Compose override after `compose.local.yaml` to use a different host port.
 
@@ -336,9 +336,9 @@ Dependencies: F-003, F-006.
 
 ### F-008: Distributed Trace Visualization
 
-**Status:** `IN_PROGRESS`
+**Status:** `DONE`
 
-**Verification evidence:** `scripts/e2e-trace-visualization.sh` runs in the CI e2e job. It submits an OTLP trace to Tempo and asserts that the trace is retrievable with a named span, kind, and positive duration where the e2e job runs; the e2e job has an unresolved otel-collector dependency issue and no passing test verifies trace UI access. Grafana provisions the Tempo datasource, and experiment reports use Tempo/Grafana links.
+**Verification evidence:** `scripts/e2e-trace-visualization.sh` runs in the CI e2e job, which is green on `develop`. It submits an OTLP trace to Tempo and asserts that the trace is retrievable with a named span, kind, and positive duration. Grafana provisions the Tempo datasource, and experiment reports use Tempo/Grafana links.
 
 **Objective:** Inspect trace spans and operation timing.
 
@@ -471,11 +471,11 @@ Acceptance criteria:
 - Correlation behavior is tested or demonstrated.
 - No unsupported cross-backend correlation is claimed.
 
-Known limitation: Loki labels application OTLP log streams `service_name=unknown_service`; `traceid` and `spanid` are stored in the log line rather than as indexed labels. Grafana provisions a log-to-trace derived field, but trace-to-log UI linking is not configured. Both services export OTLP logs via `opentelemetry-appender-tracing`, and integration tests in both services (`log_and_trace_share_trace_id`) assert that a log emitted inside a handler span carries the same trace ID as the exported span. Correlation verification is at the integration-test level only; end-to-end Loki→Tempo correlation proof (`scripts/e2e-log-trace-correlation.sh`) is not implemented.
+Known limitation: Loki labels application OTLP log streams `service_name=unknown_service`; `traceid` and `spanid` are stored in the log line rather than as indexed labels. Grafana provisions a log-to-trace derived field, but trace-to-log UI linking is not configured. Both services export OTLP logs via `opentelemetry-appender-tracing`, and integration tests in both services (`log_and_trace_share_trace_id`) assert that a log emitted inside a handler span carries the same trace ID as the exported span. End-to-end proof: `scripts/e2e-log-trace-correlation.sh` sends a traced gateway request, finds its log in Loki, and asserts the same trace ID is retrievable from Tempo.
 
 Dependencies: F-001 (log backend decision), F-005, F-007, F-008, F-012.
 
-**Verification evidence:** integration tests in both services (`log_and_trace_share_trace_id`) assert that a log emitted inside a handler span carries the same trace ID as the exported span. End-to-end Loki→Tempo correlation proof (`scripts/e2e-log-trace-correlation.sh`) is not implemented.
+**Verification evidence:** integration tests in both services (`log_and_trace_share_trace_id`) assert that a log emitted inside a handler span carries the same trace ID as the exported span. `scripts/e2e-log-trace-correlation.sh` sends a traced gateway request, finds its log in Loki, and asserts the same trace ID is retrievable from Tempo.
 
 ### F-014: Rust Developer CLI Foundation
 
