@@ -479,18 +479,22 @@ task marked [BLOCKED] until its dependency is resolved.
 
 ## Gaps & Verification
 
-- [ ] **V-01: Verify F-013 claims end to end.**
+- [x] **V-01: Verify F-013 claims end to end.**
   F-013 (Log Pipeline and Trace Correlation) is marked DONE but Loki is not
   provisioned and the Collector has no logs pipeline. Confirm with
   `docker compose config` and by inspecting deploy/otel-collector/config.yaml
   before acting on F-013-01.
   Files: compose.yaml, deploy/otel-collector/config.yaml.
-  Status: PARTIAL — Loki IS provisioned (compose.yaml:93-113) and Collector
-  logs pipeline EXISTS (config.yaml:56-59), contradicting the claim "Loki is not
-  provisioned and the Collector has no logs pipeline." However app OTLP log
-  export and trace/span ID correlation are NOT implemented despite FEATURES.md
-  F-013 claiming both exist. cc944e2 attribution removed (cc944e2 does not
-  touch these files).
+  Status: DONE — Loki IS provisioned (compose.yaml:93-113) and Collector logs
+  pipeline EXISTS (config.yaml:56-59), contradicting the claim "Loki is not
+  provisioned and the Collector has no logs pipeline." App OTLP log export and
+  trace/span ID correlation are NOT implemented end-to-end despite FEATURES.md
+  F-013 claiming both exist; FEATURES.md F-013 known limitation and verification
+  evidence amended to reflect integration-test-level correlation only.
+  docs/FEATURES.md F-003 and F-008 demoted to IN_PROGRESS (no automated
+  verification for health checks/startup/shutdown and trace UI access
+  respectively). F-019 kept DONE (doc-only scope accepted in its known
+  limitation). cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [x] **V-02: Verify gateway service wiring.**
   Gateway service IS in compose.yaml with all required environment variables:
