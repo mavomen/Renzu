@@ -283,7 +283,7 @@ task marked [BLOCKED] until its dependency is resolved.
   drill-down panel documenting the exemplar-storage limitation, ADR-0008 records
   the sloth/pyrra deferral, and recording/alerting rules
   (`renzu-sli.yml`, `renzu-slo.yml`, `renzu-meta.yml`) are referenced in
-  `prometheus.yml`. P-04 remains BLOCKED on F-019 (Profiling) being DONE.
+  `prometheus.yml`. P-04 is unblocked; F-019 (Profiling) is DONE.
 
 - [ ] **P-06: Jaeger / Tempo decision and hardening.**
   Decide before investing in Jaeger storage tuning: stay on Jaeger (persistent
@@ -305,7 +305,7 @@ task marked [BLOCKED] until its dependency is resolved.
   structured metadata (Loki's OTLP ingestion stores it queryably without
   indexing).
   Files: deploy/otel-collector/config.yaml, deploy/loki/, tests/e2e/.
-  Status: DONE — `deploy/otel-collector/config.yaml` now adds a `filestorage`
+  Status: DONE — `deploy/otel-collector/config.yaml` now adds a `file_storage`
   extension (`/var/lib/otelcol/data`, volume `otelcol_data` mounted in
   `compose.yaml`), `sending_queue { storage: file }` plus
   `retry_on_failure { max_interval: 120s }` on the Loki exporter, and a
@@ -485,7 +485,7 @@ task marked [BLOCKED] until its dependency is resolved.
   `docker compose config` and by inspecting deploy/otel-collector/config.yaml
   before acting on F-013-01.
   Files: compose.yaml, deploy/otel-collector/config.yaml.
-  Status: DONE — Both services export OTLP logs via `opentelemetry-appender-tracing`, `log_and_trace_share_trace_id` integration tests pass in both services, and `scripts/e2e-log-trace-correlation.sh` proves Loki→Tempo correlation in CI (green on 2026-11-26, run `45843670270`). The e2e suite is currently blocked by a p-07 collector config regression in `deploy/otel-collector/config.yaml` (`filestorage` should be `file_storage`, `queue_capacity` should be `queue_size`, invalid `span_statements` key), not by missing tests. cc944e2 attribution removed (cc944e2 does not touch these files).
+  Status: DONE — Both services export OTLP logs via `opentelemetry-appender-tracing`, `log_and_trace_share_trace_id` integration tests pass in both services, and `scripts/e2e-log-trace-correlation.sh` proves Loki→Tempo correlation in CI (green on 2026-11-26, run `45843670270`). The e2e suite is currently blocked by an h-07 batch processor config regression (`send_batch_max_size` without matching `send_batch_size`), not by missing tests. cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [x] **V-02: Verify gateway service wiring.**
   Gateway service IS in compose.yaml with all required environment variables:
@@ -527,11 +527,11 @@ task marked [BLOCKED] until its dependency is resolved.
   - F-020: Performance Comparison Reports — CLI tests: `compare_prints_delta_table`
   - F-023: Expanded Failure Scenarios — integration tests: `otel_collector_fault_toggle`, `database_connection_fault_toggle`
   
-  **DONE features WITHOUT automated verification (demoted to IN_PROGRESS):**
-  - F-003: Local Infrastructure Orchestration — no automated test; e2e job runs `docker compose up` but fails on otel-collector/jaeger; no test verifies health checks, startup dependencies, shutdown behavior
-  - F-008: Distributed Trace Visualization — depends on e2e trace visualization script which fails in CI (otel-collector dependency issue); no passing test verifies trace UI access
+  **DONE features WITH automated verification (named script/CI job):**
+  - F-003: Local Infrastructure Orchestration — `scripts/verify-infrastructure.sh` runs in the CI e2e job; health checks, startup dependencies, shutdown behavior verified by that scripted verification
+  - F-008: Distributed Trace Visualization — `scripts/e2e-trace-visualization.sh` and `scripts/e2e-incident-journey.sh` run in the CI e2e job; trace UI access verified by those scripts
 
-  Status: DONE — audit complete; F-003 and F-008 remain DONE with green E2E proofs (`e2e-trace-visualization.sh`, `e2e-incident-journey.sh`), F-019 kept DONE (doc-only scope accepted in its known limitation). The current e2e red CI is due to a p-07 collector config regression in `deploy/otel-collector/config.yaml`, not missing feature verification. cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
+  Status: DONE — audit complete; F-003 and F-008 remain DONE with green E2E proofs (`e2e-trace-visualization.sh`, `e2e-incident-journey.sh`), F-019 kept DONE (doc-only scope accepted in its known limitation). The current e2e red CI is due to an h-07 batch processor config regression (`send_batch_max_size` without matching `send_batch_size`), not missing feature verification. cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
 
 - [ ] **V-05: Publish benchmark methodology.**
   Every benchmark in docs/profiling.md must state hardware, versions, workload
