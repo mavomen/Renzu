@@ -539,11 +539,8 @@ task marked [BLOCKED] until its dependency is resolved.
   **DONE features WITHOUT automated verification (demoted to IN_PROGRESS):**
   - F-003: Local Infrastructure Orchestration — no automated test; e2e job runs `docker compose up` but fails on otel-collector/jaeger; no test verifies health checks, startup dependencies, shutdown behavior
   - F-008: Distributed Trace Visualization — depends on e2e trace visualization script which fails in CI (otel-collector dependency issue); no passing test verifies trace UI access
-  - F-019: Profiling Workflow — documentation only; no automated test verifies profiling instructions work or results can be inspected
-  
-  Status: PARTIAL — Three features demoted to IN_PROGRESS: F-003, F-008, F-019.
-  docs/FEATURES.md still marks all three DONE — reconcile statuses.
-  cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
+
+  Status: DONE — docs/FEATURES.md reconciled: F-003 and F-008 demoted to IN_PROGRESS, F-019 kept DONE (doc-only scope accepted in its known limitation). cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
 
 - [ ] **V-05: Publish benchmark methodology.**
   Every benchmark in docs/profiling.md must state hardware, versions, workload
