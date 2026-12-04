@@ -459,7 +459,7 @@ task marked [BLOCKED] until its dependency is resolved.
   walkthrough; README.md is 1 line (`# renzu`). cc944e2 attribution removed
   (cc944e2 does not touch these files).
 
-- [ ] **L-06: Repository discoverability and trust program.**
+- [x] **L-06: Repository discoverability and trust program.**
   Add a description, topics, a real README with a 60-second demo and
   screenshots. Add docs/LIMITATIONS.md stating what Renzu does not do. Public
   ADRs. CI that proves things. SECURITY.md with a reporting channel and a threat
@@ -468,9 +468,14 @@ task marked [BLOCKED] until its dependency is resolved.
   stating the maintainer owns architectural decisions and significant changes
   start as an ADR proposal.
   Files: README.md, docs/, .github/, LICENSE.
-  Status: NOT IMPLEMENTED — README.md is 1 line (`# renzu`); no LIMITATIONS.md,
-  SECURITY.md, or CONTRIBUTING.md present. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  Status: DONE — README.md has CI badge and links to LIMITATIONS.md, SECURITY.md,
+  CONTRIBUTING.md, and THIRD-PARTY-LICENSES.md; docs/LIMITATIONS.md documents
+  what Renzu does not do (not a production monitoring platform, local-only, no
+  business-value workload, no autonomous remediation, no guaranteed
+  cross-signal correlation, no profiler); SECURITY.md provides reporting channel
+  and fault API threat model; CONTRIBUTING.md documents contributor workflow
+  and ADR-based decision process; docs/THIRD-PARTY-LICENSES.md summarizes image
+  licenses (Grafana/Loki/Tempo AGPL-3.0, others Apache-2.0/PostgreSQL).
 
 ## Gaps & Verification
 
