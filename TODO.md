@@ -550,32 +550,36 @@ task marked [BLOCKED] until its dependency is resolved.
   no published benchmark data. cc944e2 attribution removed (cc944e2 does not
   touch docs/profiling.md).
 
-- [ ] **V-06: Add a limitations page.**
+- [x] **V-06: Add a limitations page.**
   docs/LIMITATIONS.md stating what Renzu does not do: not a production
   monitoring platform, not a replacement for Prometheus/Grafana/Jaeger, local
   only, no business-value workload, no autonomous remediation, no guaranteed
   cross-signal correlation.
   Files: docs/LIMITATIONS.md.
-  Status: NOT IMPLEMENTED — no docs/LIMITATIONS.md present. cc944e2 attribution
-  removed (cc944e2 does not touch docs/LIMITATIONS.md).
+  Status: DONE — docs/LIMITATIONS.md created by L-06 (commit a5a3653); not a
+  production monitoring platform, not a replacement for Prometheus/Grafana/Jaeger,
+  local only, no business-value workload, no autonomous remediation, no guaranteed
+  cross-signal correlation documented. cc944e2 attribution removed (cc944e2 does
+  not touch docs/LIMITATIONS.md).
 
-- [ ] **V-07: Third-party license summary.**
+- [x] **V-07: Third-party license summary.**
   Record licenses for bundled configs and images. Grafana, Loki and Tempo are
   AGPL-3.0 — Renzu orchestrates unmodified upstream images rather than
   redistributing modified copies. Confirm with a lawyer if commercial use is
   planned.
   Files: LICENSE, docs/.
-  Status: PARTIAL — LICENSE exists (MIT) and ADR-0003 (0003-project-license.md)
-  records the choice; however no third-party license summary document exists for
-  bundled images (Grafana/Loki/Tempo AGPL-3.0). cc944e2 attribution removed
+  Status: DONE — docs/THIRD-PARTY-LICENSES.md created by L-06 (commit a5a3653)
+  summarizes Grafana/Loki/Tempo AGPL-3.0; LICENSE is MIT and ADR-0003
+  (0003-project-license.md) records the choice. cc944e2 attribution removed
   (cc944e2 does not touch LICENSE or docs/).
 
-- [ ] **V-08: Security review of the fault API.**
+- [x] **V-08: Security review of the fault API.**
   SECURITY.md with a reporting channel and a threat model for the fault API:
   who can call /faults/*, what can go wrong, blast radius, and how a crashed
   runner leaving a fault active is detected and recovered (H-02 TTL).
   Files: SECURITY.md, apps/gateway/src/server.rs.
-  Status: NOT IMPLEMENTED — no SECURITY.md present; no threat model for fault API.
+  Status: DONE — SECURITY.md created by L-06 (commit a5a3653) with reporting
+  channel, threat model for /faults/*, blast radius, and H-02 TTL recovery.
   cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [ ] **V-09: Competitive positioning note.**
