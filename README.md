@@ -13,6 +13,7 @@ platform. There are no releases or published images.
 ## Governance
 
 - [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — what Renzu does not do
+- [docs/competitive-positioning.md](docs/competitive-positioning.md) — what Renzu does and does not compete on
 - [SECURITY.md](SECURITY.md) — security reporting channel and fault API threat model
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contributor workflow and architectural decision process
 - [docs/THIRD-PARTY-LICENSES.md](docs/THIRD-PARTY-LICENSES.md) — third-party image licenses
