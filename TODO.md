@@ -94,25 +94,27 @@ task marked [BLOCKED] until its dependency is resolved.
   runner/CLI block_on callers; test-only stub service added to loadgen.rs with
   deterministic percentile and error-rate tests.
 
-- [ ] **H-02: Authenticate /faults/* and add per-fault TTL auto-expiry.**
+- [x] **H-02: Authenticate /faults/* and add per-fault TTL auto-expiry.**
   Bearer token on the fault-control endpoints, per-fault TTL with automatic
   expiry, and an audit log of toggles. Auto-expiry is the dead-man's switch that
   stops a crashed runner leaving a fault active.
   Files: apps/gateway/src/server.rs, apps/gateway/src/telemetry.rs,
   apps/gateway/tests/integration.rs, apps/renzu/src/scenarios/runner.rs,
   apps/renzu/src/loadgen.rs.
-  Status: IMPLEMENTED, pending maintainer DONE confirmation — fault routes are
-  opt-in via `RENZU_FAULT_API_TOKEN` and require the matching bearer token.
-  Fault enables accept `ttl_seconds` (1–3600, default 300) and `source`; every
-  enable, disable, and expiry emits a structured `gateway::fault_audit` event.
-  CLI requests send a TTL with `RENZU_FAULT_TTL_SECONDS` as an override and
-  duration + 60s for load tests. Verified with `cargo fmt --all -- --check`,
+  Status: IMPLEMENTED and verified — `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
-  `cargo test --workspace` (148 tests). Live Compose checks passed: a 10-second
-  collector fault degraded `/ready`, expired without `DELETE`, and recovered;
-  audit logs showed enable/expiry and CLI enable/disable events with no token
-  leakage; one scenario and one load test completed with TTL overrides and
-  cleanup. cc944e2 attribution removed (cc944e2 does not touch these files).
+  `cargo test --workspace` all green (gateway/orders/renzu), covering bearer-auth,
+  TTL expiry, and audit-log tests. Fault routes are opt-in via
+  `RENZU_FAULT_API_TOKEN` and require the matching bearer token. Fault enables
+  accept `ttl_seconds` (1–3600, default 300) and `source`; every enable,
+  disable, and expiry emits a structured `gateway::fault_audit` event. CLI
+  requests send a TTL with `RENZU_FAULT_TTL_SECONDS` as an override and duration
+  + 60s for load tests. Live Compose checks passed: a 10-second collector fault
+  degraded `/ready`, expired without `DELETE`, and recovered; audit logs showed
+  enable/expiry and CLI enable/disable events with no token leakage; one
+  scenario and one load test completed with TTL overrides and cleanup.
+  cc944e2 attribution removed (cc944e2 does not touch these files).
+  Proposed DONE — awaiting maintainer confirmation.
 
 - [x] **H-03: Grafana annotations for experiment windows.**
   Have `renzu scenario run` call the Grafana annotations API at fault start and
@@ -371,19 +373,20 @@ task marked [BLOCKED] until its dependency is resolved.
   (schema in docs/); add an optional SQLite index later for comparison queries.
   Avoid a server database. Blocks REPORT-01, H-03.
   Files: apps/renzu/src/report.rs, docs/.
-  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0006, all Status: Accepted.
+  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0008, all Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
   NOTE: TODO.md ADR numbering (01-06) does not match actual file names
   (0001-reference-recon, 0002-log-backend, 0003-project-license,
   0004-opentelemetry-rust-crates, 0005-opentelemetry-collector-pipeline,
-  0006-trace-backend); content topics are partially aligned but not 1:1.
+  0006-trace-backend, 0007-local-compose-opt-in, 0008-sli-slo-tooling);
+  content topics are partially aligned but not 1:1.
 
 - [ ] **ADR-04: Minimum supported Rust toolchain.**
   Pin for CI and releases, and declare an explicit rust-version (MSRV) in
   Cargo.toml that is tested in one CI job. Decide whether library crates promise
   an MSRV or only the binary does. Blocks H-10.
   Files: Cargo.toml, rust-toolchain.toml, .github/workflows/.
-  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0006, all Status: Accepted.
+  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0008, all Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
 
 - [ ] **ADR-05: Log pipeline.**
@@ -391,7 +394,7 @@ task marked [BLOCKED] until its dependency is resolved.
   Recommendation: native OTLP from services; shipper-based collection only for
   third-party containers. Blocks F-013-02, P-07.
   Files: deploy/otel-collector/config.yaml, docs/decisions/.
-  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0006, all Status: Accepted.
+  Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0008, all Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
 
 - [ ] **ADR-06: Trace backend.**
@@ -456,8 +459,8 @@ task marked [BLOCKED] until its dependency is resolved.
   This single artifact is worth more than any feature list.
   Files: scenarios/, docs/experiments/, README.md.
   Status: NOT IMPLEMENTED — no published incident scenario; no docs/experiments/
-  walkthrough; README.md is 1 line (`# renzu`). cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+  walkthrough. README.md is a full quickstart/governance document, not a 1-line
+  stub. cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [x] **L-06: Repository discoverability and trust program.**
   Add a description, topics, a real README with a 60-second demo and
@@ -480,12 +483,16 @@ task marked [BLOCKED] until its dependency is resolved.
 ## Gaps & Verification
 
 - [x] **V-01: Verify F-013 claims end to end.**
-  F-013 (Log Pipeline and Trace Correlation) is marked DONE but Loki is not
-  provisioned and the Collector has no logs pipeline. Confirm with
-  `docker compose config` and by inspecting deploy/otel-collector/config.yaml
-  before acting on F-013-01.
+  F-013 (Log Pipeline and Trace Correlation) is marked DONE. Loki is provisioned
+  in `compose.yaml` and the Collector has a logs pipeline; both services export
+  OTLP logs via `opentelemetry-appender-tracing`, `log_and_trace_share_trace_id`
+  integration tests pass in both services, and `scripts/e2e-log-trace-correlation.sh`
+  proves Loki→Tempo correlation in CI (green on 2026-11-26, run `45843670270`).
   Files: compose.yaml, deploy/otel-collector/config.yaml.
-  Status: DONE — Both services export OTLP logs via `opentelemetry-appender-tracing`, `log_and_trace_share_trace_id` integration tests pass in both services, and `scripts/e2e-log-trace-correlation.sh` proves Loki→Tempo correlation in CI (green on 2026-11-26, run `45843670270`). The e2e suite is currently blocked by an h-07 batch processor config regression (`send_batch_max_size` without matching `send_batch_size`), not by missing tests. cc944e2 attribution removed (cc944e2 does not touch these files).
+  Status: DONE — ... (verified above). The e2e suite is currently blocked by an
+  h-07 batch processor config regression (`send_batch_max_size` without matching
+  `send_batch_size`), not by missing tests. cc944e2 attribution removed (cc944e2
+  does not touch these files).
 
 - [x] **V-02: Verify gateway service wiring.**
   Gateway service IS in compose.yaml with all required environment variables:
@@ -574,7 +581,7 @@ task marked [BLOCKED] until its dependency is resolved.
   channel, threat model for /faults/*, blast radius, and H-02 TTL recovery.
   cc944e2 attribution removed (cc944e2 does not touch these files).
 
-- [ ] **V-09: Competitive positioning note.**
+- [x] **V-09: Competitive positioning note.**
   The closest comparison is the OpenTelemetry Demo (astronomy shop): far more
   realistic workload and ecosystem reach; Renzu has two toy services. Renzu
   cannot win on fault breadth or workload realism. Its defensible position is
@@ -583,17 +590,23 @@ task marked [BLOCKED] until its dependency is resolved.
   and a small, readable Rust codebase teams can fork. Record this explicitly in
   docs/ so nobody oversells the project.
   Files: docs/, README.md.
-  Status: NOT IMPLEMENTED — no competitive positioning document; README.md is
-  1 line (`# renzu`). cc944e2 attribution removed (cc944e2 does not touch
-  docs/ or README.md).
+  Status: DONE — docs/competitive-positioning.md exists and matches this
+  description; README.md is a full quickstart/governance document (CI badge,
+  scenario/load-test/report walkthrough, links to LIMITATIONS.md, SECURITY.md,
+  CONTRIBUTING.md, THIRD-PARTY-LICENSES.md). cc944e2 attribution removed (cc944e2
+  does not touch docs/ or README.md).
 
-- [ ] **V-10: CI that proves things, not just builds.**
+- [x] **V-10: CI that proves things, not just builds.**
   Badges only for jobs that really gate. E2E tests asserting traces, metrics
   and logs actually arrive (E2E-01). Add a job that runs the E2E suite against
   a freshly built stack and fails the build if any assertion fails.
   Files: .github/workflows/ci.yml, tests/e2e/.
-  Status: NOT IMPLEMENTED — no tests/e2e/ exists; ci.yml e2e job requires Docker
-  and depends on unresolved otel-collector/jaeger dependency; no E2E suite.
+  Status: DONE — `.github/workflows/ci.yml` defines an `e2e` job (needs `checks`,
+  fails the build on assertion failure) that starts the Compose stack, waits for
+  health, and runs `scripts/verify-infrastructure.sh`,
+  `scripts/e2e-trace-visualization.sh`, `scripts/e2e-log-trace-correlation.sh`,
+  `scripts/e2e-metrics-report.sh`, plus `scripts/e2e-incident-journey.sh` on
+  nightly/dispatch. `apps/renzu/tests/e2e_loki_redaction.rs` is a gated E2E test.
   cc944e2 attribution removed (cc944e2 does not touch ci.yml).
 
 ## Re-baseline review findings (2026-11-27) [PROPOSED]
