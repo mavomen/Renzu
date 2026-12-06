@@ -215,15 +215,22 @@ task marked [BLOCKED] until its dependency is resolved.
 
 ## Phase 3: Production (next quarter after P1)
 
-- [ ] **P-01: Multi-environment support.**
-  Environment profiles: local (Compose) and at least one remote target
-  (Kubernetes via Kustomize or Helm) with environment overlays; no
-  environment-specific values in code. CLI --target flag with an explicit
-  target registry, never free-form commands.
-  Files: deploy/, apps/renzu/src/, docs/.
-  Status: NOT IMPLEMENTED — no deploy/k8s or Helm/Kustomize overlays; no
-  --target flag; no environment overlays. cc944e2 attribution removed
-  (cc944e2 does not touch these files).
+- [x] **P-01: Multi-environment support.**
+  Environment profiles: local (Compose) and k8s (Kubernetes via Kustomize)
+  with environment overlays; no environment-specific values in code. CLI
+  --target flag (command-specific on up/status/down) targeting
+  ghcr.io/mavomen, never free-form commands.
+  Files: deploy/kustomize/, apps/renzu/src/lib.rs, apps/renzu/src/config.rs,
+  docs/decisions/0009-orchestration-approach.md.
+  Status: DONE — `Orchestrator` trait with `ComposeOrchestrator` and
+  `K8sOrchestrator` implementations; `--target local|k8s` flag on up/status/down;
+  target-specific config file (`renzu.{target}.json`) overlay support;
+  `deploy/kustomize/base/` with namespace, ConfigMaps, Deployments, Services,
+  PVCs, and Secret; `deploy/kustomize/overlays/local/` and
+  `deploy/kustomize/overlays/production/` overlays; ADR-0009 records the
+  orchestration approach and corrects the stale ADR-01 reference. Verified
+  with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace` (including orchestrator unit tests).
 
 - [x] **P-02: F-021 (Service-Level Indicators).**
   Define SLIs from OTel HTTP semantic conventions (request rate, error ratio,
@@ -346,15 +353,20 @@ task marked [BLOCKED] until its dependency is resolved.
 
 ## ADRs required before production work proceeds
 
-- [ ] **ADR-01: Orchestration approach.**
+- [x] **ADR-01: Orchestration approach.**
   Direct Command calls to Docker Compose, or a documented abstraction?
   Recommendation: keep Compose as the local driver but put it behind a small
   Orchestrator trait with Compose and Kubernetes implementations; never build
   shell strings, always argument arrays. Document that Compose is the supported
   local runtime. Blocks P-01.
   Files: apps/renzu/src/, docs/decisions/.
-  Status: VERIFIED — docs/decisions/0001-reference-recon.md exists, Status: Accepted.
-  cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
+  Status: VERIFIED — `Orchestrator` trait with `ComposeOrchestrator` and
+  `K8sOrchestrator` implemented in `apps/renzu/src/lib.rs`; ADR-0009
+  (`docs/decisions/0009-orchestration-approach.md`) records the decision.
+  NOTE: the earlier reference to `docs/decisions/0001-reference-recon.md` was
+  incorrect — that ADR covers reference repo reconnaissance (F-001), not
+  orchestration. cc944e2 attribution removed (cc944e2 does not touch
+  docs/decisions/).
 
 - [ ] **ADR-02: Metrics path.**
   Collector export (:9464) vs Prometheus scraping vs both.

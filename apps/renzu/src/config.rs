@@ -38,12 +38,24 @@ const DEFAULT_ENVIRONMENT: &str = "local";
 /// Default log level.
 const DEFAULT_LOG_LEVEL: &str = "info";
 
+/// Default target environment.
+const DEFAULT_TARGET: &str = "local";
+
+/// Default container image registry.
+const DEFAULT_REGISTRY: &str = "ghcr.io/mavomen";
+
+/// Valid target environments.
+pub const VALID_TARGETS: &[&str] = &["local", "k8s"];
+
 /// Resolved, validated configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub compose_file: Option<PathBuf>,
     pub fault_api_token: Option<String>,
     pub fault_ttl_seconds: Option<u64>,
+    pub target: String,
+    pub kustomize_dir: Option<PathBuf>,
+    pub registry: String,
     pub tempo_url: String,
     pub grafana_url: String,
     pub grafana_user: Option<String>,
@@ -69,15 +81,17 @@ pub enum ConfigError {
 impl Config {
     /// Load configuration from defaults, config file, and environment.
     ///
-    /// Precedence: defaults < config file < environment variables. The config
-    /// file is `renzu.json` in the current working directory, or the path named
-    /// by `RENZU_CONFIG_FILE`. A missing default config file is not an error; a
+    /// Precedence (lowest to highest): defaults < config file (`renzu.json`) <
+    /// target-specific config file (`renzu.{target}.json`) < environment
+    /// variables (`RENZU_*`) < CLI flags. The config file is `renzu.json` in
+    /// the current working directory, or the path named by
+    /// `RENZU_CONFIG_FILE`. A missing default config file is not an error; a
     /// missing explicitly-named file or a malformed file is.
     pub fn load() -> Result<Config, ConfigError> {
         let path = config_file_path();
         let explicitly_set = std::env::var(CONFIG_FILE_ENV).is_ok();
 
-        let file = if path.exists() {
+        let base = if path.exists() {
             Some(read_config_file(&path)?)
         } else if explicitly_set {
             return Err(ConfigError::NotFound(path.clone()));
@@ -85,31 +99,82 @@ impl Config {
             None
         };
 
+        let target = env_string("RENZU_TARGET")
+            .or_else(|| base.as_ref().and_then(|f| f.target.clone()))
+            .unwrap_or_else(|| DEFAULT_TARGET.to_string());
+
+        // Load the target-specific overlay (renzu.<target>.json) after the base
+        // config file so target-specific values override base values.
+        let target_file_name = format!("renzu.{target}.json");
+        let target_path = path.with_file_name(&target_file_name);
+        let target_overlay = if target_path.exists() {
+            Some(read_config_file(&target_path)?)
+        } else if explicitly_set {
+            // If RENZU_CONFIG_FILE was explicitly set, a missing target overlay
+            // is not an error (it is optional); only the base file matters.
+            None
+        } else {
+            None
+        };
+
         Ok(Config {
-            compose_file: file.as_ref().and_then(|f| f.compose_file.clone()),
+            compose_file: env_string("RENZU_COMPOSE_FILE")
+                .map(PathBuf::from)
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.compose_file.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.compose_file.clone())),
             fault_api_token: env_string("RENZU_FAULT_API_TOKEN")
-                .or_else(|| file.as_ref().and_then(|f| f.fault_api_token.clone())),
+                .or_else(|| {
+                    target_overlay
+                        .as_ref()
+                        .and_then(|f| f.fault_api_token.clone())
+                })
+                .or_else(|| base.as_ref().and_then(|f| f.fault_api_token.clone())),
             fault_ttl_seconds: env_u64("RENZU_FAULT_TTL_SECONDS")
-                .or_else(|| file.as_ref().and_then(|f| f.fault_ttl_seconds))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.fault_ttl_seconds))
+                .or_else(|| base.as_ref().and_then(|f| f.fault_ttl_seconds))
                 .or(Some(DEFAULT_FAULT_TTL_SECS)),
+            target,
+            kustomize_dir: env_string("RENZU_KUSTOMIZE_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    target_overlay
+                        .as_ref()
+                        .and_then(|f| f.kustomize_dir.clone())
+                })
+                .or_else(|| base.as_ref().and_then(|f| f.kustomize_dir.clone())),
+            registry: env_string("RENZU_REGISTRY")
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.registry.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.registry.clone()))
+                .unwrap_or_else(|| DEFAULT_REGISTRY.to_string()),
             tempo_url: env_string("RENZU_TEMPO_URL")
-                .or_else(|| file.as_ref().and_then(|f| f.tempo_url.clone()))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.tempo_url.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.tempo_url.clone()))
                 .unwrap_or_else(|| DEFAULT_TEMPO_URL.to_string()),
             grafana_url: env_string("RENZU_GRAFANA_URL")
-                .or_else(|| file.as_ref().and_then(|f| f.grafana_url.clone()))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.grafana_url.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.grafana_url.clone()))
                 .unwrap_or_else(|| DEFAULT_GRAFANA_URL.to_string()),
             grafana_user: env_string("RENZU_GRAFANA_USER")
-                .or_else(|| file.as_ref().and_then(|f| f.grafana_user.clone())),
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.grafana_user.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.grafana_user.clone())),
             grafana_password: env_string("RENZU_GRAFANA_PASSWORD")
-                .or_else(|| file.as_ref().and_then(|f| f.grafana_password.clone())),
+                .or_else(|| {
+                    target_overlay
+                        .as_ref()
+                        .and_then(|f| f.grafana_password.clone())
+                })
+                .or_else(|| base.as_ref().and_then(|f| f.grafana_password.clone())),
             reports_dir: env_string("RENZU_REPORTS_DIR")
-                .or_else(|| file.as_ref().and_then(|f| f.reports_dir.clone()))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.reports_dir.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.reports_dir.clone()))
                 .unwrap_or_else(|| DEFAULT_REPORTS_DIR.to_string()),
             environment: env_string("RENZU_ENVIRONMENT")
-                .or_else(|| file.as_ref().and_then(|f| f.environment.clone()))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.environment.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.environment.clone()))
                 .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_string()),
             log_level: env_string("RENZU_LOG_LEVEL")
-                .or_else(|| file.as_ref().and_then(|f| f.log_level.clone()))
+                .or_else(|| target_overlay.as_ref().and_then(|f| f.log_level.clone()))
+                .or_else(|| base.as_ref().and_then(|f| f.log_level.clone()))
                 .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
         })
     }
@@ -119,6 +184,12 @@ impl Config {
     /// Returns an actionable [`ConfigError::Invalid`] for out-of-range or
     /// otherwise unacceptable values. Never panics.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !VALID_TARGETS.contains(&self.target.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "target must be one of {:?}, got {:?}",
+                VALID_TARGETS, self.target
+            )));
+        }
         if let Some(secs) = self.fault_ttl_seconds {
             if !(1..=MAX_FAULT_TTL_SECS).contains(&secs) {
                 return Err(ConfigError::Invalid(format!(
@@ -134,6 +205,11 @@ impl Config {
         if self.grafana_url.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "grafana_url must not be empty".to_string(),
+            ));
+        }
+        if self.registry.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "registry must not be empty".to_string(),
             ));
         }
         if self.reports_dir.trim().is_empty() {
@@ -186,6 +262,16 @@ impl std::fmt::Display for Config {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("{DEFAULT_FAULT_TTL_SECS} (default)"))
         )?;
+        writeln!(f, "  target: {}", self.target)?;
+        writeln!(
+            f,
+            "  kustomize_dir: {}",
+            self.kustomize_dir
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "<default>".to_string())
+        )?;
+        writeln!(f, "  registry: {}", self.registry)?;
         writeln!(f, "  tempo_url: {}", self.tempo_url)?;
         writeln!(f, "  grafana_url: {}", self.grafana_url)?;
         writeln!(
@@ -257,6 +343,12 @@ struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     fault_ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kustomize_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tempo_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grafana_url: Option<String>,
@@ -297,8 +389,86 @@ mod tests {
         assert!(!config.grafana_url.trim().is_empty());
         assert!(!config.reports_dir.trim().is_empty());
         assert!(!config.environment.trim().is_empty());
+        // New defaults.
+        assert_eq!(config.target, DEFAULT_TARGET);
+        assert_eq!(config.registry, DEFAULT_REGISTRY);
+        assert!(config.kustomize_dir.is_none());
         let _ = std::env::set_current_dir(&prev);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_target_specific_config_file_overrides_base() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
+        clear_env_vars();
+        let dir = unique_temp_dir();
+        let prev = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(&dir);
+        write_config_file(
+            &dir,
+            "renzu.json",
+            r#"{"tempo_url":"http://tempo-file:9464","target":"local"}"#,
+        );
+        write_config_file(
+            &dir,
+            "renzu.k8s.json",
+            r#"{"tempo_url":"http://tempo-k8s:9464","registry":"ghcr.io/custom"}"#,
+        );
+        // With no RENZU_TARGET set, target defaults to "local" and renzu.k8s.json
+        // is NOT loaded (target-specific file matches resolved target "local").
+        let config = Config::load().expect("config should load");
+        assert_eq!(config.target, "local");
+        assert_eq!(config.tempo_url, "http://tempo-file:9464");
+        assert_eq!(config.registry, DEFAULT_REGISTRY);
+
+        // With RENZU_TARGET=k8s, the k8s overlay should override base values.
+        std::env::set_var("RENZU_TARGET", "k8s");
+        let config = Config::load().expect("target-specific config should load");
+        assert_eq!(config.target, "k8s");
+        assert_eq!(config.tempo_url, "http://tempo-k8s:9464");
+        assert_eq!(config.registry, "ghcr.io/custom");
+
+        clear_env_vars();
+        let _ = std::env::set_current_dir(&prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_target() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
+        let mut config = base_config();
+        config.target = "production".to_string();
+        let error = config
+            .validate()
+            .expect_err("invalid target should be invalid");
+        assert!(
+            error.to_string().contains("target"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_valid_targets() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
+        for target in ["local", "k8s"] {
+            let mut config = base_config();
+            config.target = target.to_string();
+            config.validate().expect("target {target} should be valid");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_registry() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
+        let mut config = base_config();
+        config.registry = String::new();
+        let error = config
+            .validate()
+            .expect_err("empty registry should be invalid");
+        assert!(
+            error.to_string().contains("registry"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -532,6 +702,9 @@ mod tests {
     fn clear_env_vars() {
         for var in [
             "RENZU_CONFIG_FILE",
+            "RENZU_COMPOSE_FILE",
+            "RENZU_TARGET",
+            "RENZU_REGISTRY",
             "RENZU_TEMPO_URL",
             "RENZU_LOG_LEVEL",
             "RENZU_TEST_BLANK",
@@ -547,6 +720,9 @@ mod tests {
             compose_file: None,
             fault_api_token: None,
             fault_ttl_seconds: Some(300),
+            target: DEFAULT_TARGET.to_string(),
+            kustomize_dir: None,
+            registry: DEFAULT_REGISTRY.to_string(),
             tempo_url: DEFAULT_TEMPO_URL.to_string(),
             grafana_url: DEFAULT_GRAFANA_URL.to_string(),
             grafana_user: None,
