@@ -24,19 +24,22 @@ groups:
 
       # Availability SLI: 1 - (error_rate / total_rate) as a fraction in [0, 1].
       # Errors are requests with status code >= 400 (per metrics.rs definition).
+      # http.method and http.status_code are aggregated away by plain sum() to
+      # keep SLIs low-cardinality. service.name label is dropped by sum(); the
+      # offline `renzu sli` CLI retains per-service breakdown.
       - record: renzu_sli_availability
         expr: >
           1 - (
-            sum(rate(renzu_http_request_errors_total[5m])) by (service.name)
+            sum(rate(renzu_http_request_errors_total[5m]))
             /
-            sum(rate(renzu_http_requests_total[5m])) by (service.name)
+            sum(rate(renzu_http_requests_total[5m]))
           )
 
       # Latency p95 SLI: p95 request duration in seconds.
       - record: renzu_sli_latency_p95_seconds
         expr: >
           histogram_quantile(0.95,
-            sum by (le, service.name) (
+            sum by (le) (
               rate(renzu_http_request_duration_seconds_bucket[5m])
             )
           )
@@ -44,7 +47,7 @@ groups:
       # Request rate SLI: requests per second.
       - record: renzu_sli_request_rate
         expr: >
-          sum(rate(renzu_http_requests_total[5m])) by (service.name)
+          sum(rate(renzu_http_requests_total[5m]))
 
       # --- Orders SLIs (OTel semantic-convention metric names) ---
       #
@@ -58,7 +61,7 @@ groups:
       - record: renzu_sli_orders_latency_p95_seconds
         expr: >
           histogram_quantile(0.95,
-            sum by (le, service.name) (
+            sum by (le) (
               rate(http_server_duration_bucket[5m])
             )
           )
@@ -67,4 +70,4 @@ groups:
       # histogram's count data point (orders emits no requests_total counter).
       - record: renzu_sli_orders_request_rate
         expr: >
-          sum by (service.name) (rate(http_server_duration_count[5m]))
+          sum(rate(http_server_duration_count[5m]))
