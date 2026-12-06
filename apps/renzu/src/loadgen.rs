@@ -12,14 +12,12 @@
 use crate::grafana;
 use crate::scenarios::default_registry;
 use crate::scenarios::runner;
+use crate::target::{default_registry as target_default_registry, resolve_target};
 use hdrhistogram::Histogram;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-
-/// Base URL of the gateway fault-control and health API.
-const GATEWAY_BASE_URL: &str = "http://127.0.0.1:8080";
 
 /// Validation limits.
 const MIN_DURATION_SECS: u64 = 1;
@@ -242,6 +240,8 @@ impl LoadTestResult {
 pub enum LoadTestError {
     #[error("unknown scenario: {0}")]
     UnknownScenario(String),
+    #[error("unknown target: {0}")]
+    UnknownTarget(String),
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("gateway health check failed: {0}")]
@@ -256,9 +256,9 @@ impl LoadTestError {
     /// Convert into a [`CliError`](crate::CliError) with the appropriate exit code.
     pub fn to_cli_error(&self) -> crate::CliError {
         match self {
-            LoadTestError::InvalidConfig(_) | LoadTestError::UnknownScenario(_) => {
-                crate::CliError::Usage(self.to_string())
-            }
+            LoadTestError::InvalidConfig(_)
+            | LoadTestError::UnknownScenario(_)
+            | LoadTestError::UnknownTarget(_) => crate::CliError::Usage(self.to_string()),
             LoadTestError::GatewayUnreachable(_) | LoadTestError::EnableFault(_) => {
                 crate::CliError::Orchestration(self.to_string())
             }
@@ -320,6 +320,9 @@ pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, Lo
         .find(&config.scenario)
         .ok_or_else(|| LoadTestError::UnknownScenario(config.scenario.clone()))?;
 
+    let target_registry = target_default_registry();
+    let target = resolve_target(&target_registry, "local").map_err(LoadTestError::UnknownTarget)?;
+
     // Async client for gateway health checks, fault enable/disable, and load
     // generation — all driven without a blocking client or a separate Tokio
     // runtime.
@@ -329,7 +332,7 @@ pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, Lo
         .map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
 
     // Verify the gateway is up before enabling any fault.
-    let health_url = format!("{GATEWAY_BASE_URL}/health");
+    let health_url = target.health_url();
     let health_response = client
         .get(&health_url)
         .send()
@@ -366,13 +369,13 @@ pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, Lo
     // fault open if this process crashes before cleanup.
     let ttl_seconds =
         runner::fault_ttl_seconds(Some(config.duration)).map_err(LoadTestError::EnableFault)?;
-    runner::enable_fault(&client, scenario, ttl_seconds)
+    runner::enable_fault(&client, target, scenario, ttl_seconds)
         .await
         .map_err(LoadTestError::EnableFault)?;
 
     let generate_result = generate_load(&client, config).await;
 
-    let disable_result = runner::disable_fault(&client, scenario).await;
+    let disable_result = runner::disable_fault(&client, target, scenario).await;
 
     // Close the annotation (best-effort).
     if let Some(id) = &annotation_id {
