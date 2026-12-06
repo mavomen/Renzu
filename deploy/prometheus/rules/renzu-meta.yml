@@ -7,10 +7,7 @@ groups:
       # Used as a dead-man's switch: if this grows large, telemetry is silent.
       - record: renzu_telemetry_silence_seconds
         expr: >
-          time() - max_over_time(
-            (max by (job) (otelcol_exporter_sent_spans_sum) > 0)
-            [1m]
-          )
+          time() - max_over_time((otelcol_exporter_sent_spans_sum > 0)[5m:])
 
       # Collector exporter queue depth as a ratio of items in queue to capacity.
       # Higher values indicate backpressure building up in the export path.
