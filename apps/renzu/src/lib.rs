@@ -52,6 +52,10 @@ struct Cli {
 enum Command {
     /// Bring up the local observability environment.
     Up {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -61,6 +65,10 @@ enum Command {
     },
     /// Show the status of the local environment.
     Status {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -70,6 +78,10 @@ enum Command {
     },
     /// Tear down the local environment.
     Down {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -221,6 +233,196 @@ impl CliError {
     }
 }
 
+/// Abstraction over environment orchestration backends.
+///
+/// `renzu` supports multiple target environments (`local` via Docker Compose,
+/// `k8s` via Kubernetes/Kustomize). The `Orchestrator` trait lets `up`,
+/// `status`, and `down` dispatch to the correct backend without free-form
+/// shell string construction.
+trait Orchestrator: std::fmt::Debug {
+    /// Bring the environment up.
+    fn up(&self) -> Result<ExitCode, CliError>;
+    /// Show the status of the environment.
+    fn status(&self) -> Result<ExitCode, CliError>;
+    /// Tear the environment down.
+    fn down(&self) -> Result<ExitCode, CliError>;
+}
+
+/// Docker Compose orchestrator for the `local` target.
+#[derive(Clone, Debug)]
+struct ComposeOrchestrator {
+    files: Vec<PathBuf>,
+}
+
+impl ComposeOrchestrator {
+    fn new(files: Vec<PathBuf>) -> Self {
+        Self { files }
+    }
+}
+
+impl Orchestrator for ComposeOrchestrator {
+    fn up(&self) -> Result<ExitCode, CliError> {
+        // Generate a git-ignored `.env` with random local credentials on first
+        // `up` so compose injects secrets instead of baked-in defaults.
+        ensure_env_file()?;
+        let output = run_docker_compose(&self.files, &["up", "-d"])?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "docker compose up -d failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let deadline = Instant::now() + UP_TIMEOUT;
+        loop {
+            let ps = run_docker_compose(&self.files, &["ps"])?;
+            let services = parse_compose_ps(&String::from_utf8_lossy(&ps.stdout));
+            if all_ready(&services) {
+                return Ok(ExitCode::from(0));
+            }
+            if Instant::now() >= deadline {
+                return Err(CliError::Orchestration(format!(
+                    "environment did not become healthy in time; not ready: {}",
+                    not_ready(&services)
+                )));
+            }
+            sleep(UP_POLL_INTERVAL);
+        }
+    }
+
+    fn status(&self) -> Result<ExitCode, CliError> {
+        let output = run_docker_compose(&self.files, &["ps"])?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "docker compose ps failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let services = parse_compose_ps(&String::from_utf8_lossy(&output.stdout));
+        println!("{:<20} HEALTH", "SERVICE");
+        for service in &services {
+            println!("{:<20} {}", service.service, service.health);
+        }
+        if all_ready(&services) {
+            Ok(ExitCode::from(0))
+        } else {
+            Err(CliError::Orchestration(
+                "one or more services are not healthy".to_string(),
+            ))
+        }
+    }
+
+    fn down(&self) -> Result<ExitCode, CliError> {
+        let output = run_docker_compose(&self.files, &["down"])?;
+        if output.status.success() {
+            Ok(ExitCode::from(0))
+        } else {
+            Err(CliError::Orchestration(format!(
+                "docker compose down failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )))
+        }
+    }
+}
+
+/// Kubernetes/Kustomize orchestrator for the `k8s` target.
+///
+/// Invokes `kubectl` with Kustomize overlays. Commands are built as argument
+/// arrays (never shell strings) to avoid injection and quoting issues.
+#[derive(Clone, Debug)]
+struct K8sOrchestrator {
+    kustomize_dir: PathBuf,
+}
+
+impl K8sOrchestrator {
+    fn new(kustomize_dir: PathBuf) -> Self {
+        Self { kustomize_dir }
+    }
+}
+
+impl Orchestrator for K8sOrchestrator {
+    fn up(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("apply")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl apply -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(ExitCode::from(0))
+    }
+
+    fn status(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("get")
+            .arg("all")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl get -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{stdout}");
+        Ok(ExitCode::from(0))
+    }
+
+    fn down(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("delete")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl delete -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(ExitCode::from(0))
+    }
+}
+
+/// Resolve the orchestrator for a given target environment.
+///
+/// Returns a trait object dispatching to `ComposeOrchestrator` for `local`
+/// or `K8sOrchestrator` for `k8s`.
+fn orchestrator_for_target(
+    target: &str,
+    config: &config::Config,
+) -> Result<Box<dyn Orchestrator>, CliError> {
+    match target {
+        "local" => {
+            let files = resolve_compose_files(config.compose_file.as_deref());
+            Ok(Box::new(ComposeOrchestrator::new(files)))
+        }
+        "k8s" => {
+            let kustomize_dir = config.kustomize_dir.clone().unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .join("deploy/kustomize/overlays/k8s")
+            });
+            Ok(Box::new(K8sOrchestrator::new(kustomize_dir)))
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown target: {other}; expected one of {:?}",
+            config::VALID_TARGETS
+        ))),
+    }
+}
+
 /// Compose file name used when no flag or environment variable provides one.
 const COMPOSE_DEFAULT_FILE: &str = "compose.yaml";
 
@@ -322,9 +524,54 @@ where
 /// Dispatch a parsed command to its handler.
 fn dispatch(command: Command, config: &config::Config) -> ExitCode {
     match command {
-        Command::Up { compose_file } => run_or_report(|| run_up(compose_file)),
-        Command::Status { compose_file } => run_or_report(|| run_status(compose_file)),
-        Command::Down { compose_file } => run_or_report(|| run_down(compose_file)),
+        Command::Up {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.up()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
+        Command::Status {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.status()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
+        Command::Down {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.down()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
         Command::Scenario(scenario) => match scenario {
             Scenario::List => run_or_report(scenario_list),
             Scenario::Run { name } => run_or_report(|| scenario_run(&name)),
@@ -572,83 +819,6 @@ fn not_ready(services: &[ServiceStatus]) -> String {
         .map(|service| service.service.clone())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Bring up the local observability environment.
-///
-/// Starts services with `docker compose up -d`, then polls `docker compose
-/// ps` until every service is ready or the timeout elapses.
-fn run_up(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    // Generate a git-ignored `.env` with random local credentials on first `up`
-    // so compose injects secrets instead of baked-in defaults.
-    ensure_env_file()?;
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["up", "-d"])?;
-    if !output.status.success() {
-        return Err(CliError::Orchestration(format!(
-            "docker compose up -d failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let deadline = Instant::now() + UP_TIMEOUT;
-    loop {
-        let ps = run_docker_compose(&files, &["ps"])?;
-        let services = parse_compose_ps(&String::from_utf8_lossy(&ps.stdout));
-        if all_ready(&services) {
-            return Ok(ExitCode::from(0));
-        }
-        if Instant::now() >= deadline {
-            return Err(CliError::Orchestration(format!(
-                "environment did not become healthy in time; not ready: {}",
-                not_ready(&services)
-            )));
-        }
-        sleep(UP_POLL_INTERVAL);
-    }
-}
-
-/// Show the status of the local environment.
-///
-/// Prints a service/health table and exits 0 only when every service is
-/// ready; exits 1 otherwise or when `docker compose ps` itself fails.
-fn run_status(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["ps"])?;
-    if !output.status.success() {
-        return Err(CliError::Orchestration(format!(
-            "docker compose ps failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let services = parse_compose_ps(&String::from_utf8_lossy(&output.stdout));
-    println!("{:<20} HEALTH", "SERVICE");
-    for service in &services {
-        println!("{:<20} {}", service.service, service.health);
-    }
-    if all_ready(&services) {
-        Ok(ExitCode::from(0))
-    } else {
-        Err(CliError::Orchestration(
-            "one or more services are not healthy".to_string(),
-        ))
-    }
-}
-
-/// Tear down the local environment.
-///
-/// Exits 0 only when `docker compose down` reports success; a failed
-/// cleanup is never reported as success.
-fn run_down(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["down"])?;
-    if output.status.success() {
-        Ok(ExitCode::from(0))
-    } else {
-        Err(CliError::Orchestration(format!(
-            "docker compose down failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    }
 }
 
 /// List all available scenarios.
@@ -1170,6 +1340,89 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, ".env must be mode 0600");
         let _ = std::env::set_current_dir(&prev);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestrator_for_target_accepts_local() {
+        let config = config::Config {
+            target: "local".to_string(),
+            ..base_test_config()
+        };
+        let result = orchestrator_for_target("local", &config);
+        assert!(
+            result.is_ok(),
+            "local target should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_accepts_k8s() {
+        let config = config::Config {
+            target: "k8s".to_string(),
+            kustomize_dir: Some(std::env::temp_dir().join("renzu-test-kustomize")),
+            ..base_test_config()
+        };
+        let result = orchestrator_for_target("k8s", &config);
+        assert!(
+            result.is_ok(),
+            "k8s target should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_rejects_invalid_target() {
+        let config = base_test_config();
+        let result = orchestrator_for_target("production", &config);
+        assert!(
+            result.is_err(),
+            "invalid target should fail: {:?}",
+            result.ok()
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("unknown target"),
+            "error should mention unknown target: {err}"
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_uses_config_kustomize_dir() {
+        let custom = std::env::temp_dir().join("renzu-test-custom-kustomize");
+        let config = config::Config {
+            target: "k8s".to_string(),
+            kustomize_dir: Some(custom.clone()),
+            ..base_test_config()
+        };
+        let orchestrator =
+            orchestrator_for_target("k8s", &config).expect("k8s target should succeed");
+        // Call status which constructs kubectl args; verify it doesn't panic
+        // and returns an error (kubectl not available in test env).
+        let result = orchestrator.status();
+        assert!(
+            result.is_err(),
+            "kubectl status should error in test env: {:?}",
+            result.ok()
+        );
+    }
+
+    fn base_test_config() -> config::Config {
+        config::Config {
+            compose_file: None,
+            fault_api_token: None,
+            fault_ttl_seconds: Some(300),
+            target: "local".to_string(),
+            kustomize_dir: None,
+            registry: "ghcr.io/mavomen".to_string(),
+            tempo_url: "http://127.0.0.1:3200".to_string(),
+            grafana_url: "http://127.0.0.1:3000".to_string(),
+            grafana_user: None,
+            grafana_password: None,
+            reports_dir: "./reports".to_string(),
+            environment: "local".to_string(),
+            log_level: "info".to_string(),
+        }
     }
 
     fn unique_temp_dir() -> PathBuf {

@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: renzu
+  labels:
+    app: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      containers:
+        - name: otel-collector
+          image: ghcr.io/mavomen/otel-collector:0.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4317
+            - containerPort: 4318
+            - containerPort: 9464
+            - containerPort: 13133
+          volumeMounts:
+            - name: otel-collector-config
+              mountPath: /etc/otel-collector/config.yaml
+              subPath: config.yaml
+          resources:
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 13133
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: otel-collector-config
+          configMap:
+            name: otel-collector-config
