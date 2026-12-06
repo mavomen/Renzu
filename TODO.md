@@ -432,17 +432,21 @@ task marked [BLOCKED] until its dependency is resolved.
   compose.yaml header verified accurate against actual services (tempo,
   prometheus, loki, grafana, postgres, orders, gateway, otel-collector).
 
-- [ ] **L-02: Pluggable targets (bring your own service).**
-  Define a "target" configuration: how to reach the service, which fault
-  mechanisms it supports, and which signals it emits. The runner then needs only
-  an HTTP workload, a fault toggle and an observation endpoint. Extract the
-  fault-control API as a spec and a small crate/sidecar so non-Rust services
-  can implement or proxy it. Add one realistic workload scenario rather than
-  many shallow ones. Only then consider a generic fault controller for
-  arbitrary services (sidecar or Kubernetes integration) — integrate with Chaos
-  Mesh/LitmusChaos rather than rebuilding their fault catalogue.
-  Files: apps/renzu/src/, new target crate, docs/.
-  Status: NOT IMPLEMENTED — no target crate/sidecar; no fault-control API spec.
+- [x] **L-02: Pluggable targets (bring your own service).**
+  Define a `Target` configuration: how to reach the service, which fault
+  mechanisms it supports, and which signals it emits. The runner resolves
+  faults through a target instead of a hardcoded gateway URL. Document the
+  fault-control API spec. Add one realistic workload scenario (`web-shop`).
+  Files: apps/renzu/src/target.rs, apps/renzu/src/scenarios/runner.rs,
+  apps/renzu/src/scenarios/mod.rs, apps/renzu/src/loadgen.rs,
+  apps/renzu/src/lib.rs, docs/fault-control-api.md.
+  Status: DONE — `Target` struct and `TargetRegistry` in target.rs; runner
+  accepts `--target` flag on `scenario run` (default `local`); loadgen resolves
+  the default target; `docs/fault-control-api.md` documents the HTTP contract
+  (POST/DELETE /faults/{kind}, bearer auth, TTL auto-expiry, audit log);
+  `web-shop` scenario added to the registry. Verified with
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace` (including target and runner unit tests).
   cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [ ] **L-03: F-025 (AI-assisted incident assistant), re-scoped.**

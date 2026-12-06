@@ -19,6 +19,7 @@ mod report;
 mod scenarios;
 mod sli;
 mod slo;
+mod target;
 pub mod telemetry;
 
 use std::fs::OpenOptions;
@@ -207,6 +208,9 @@ enum Scenario {
     Run {
         /// Name of the scenario to run.
         name: String,
+        /// Target environment: `local` (Docker Compose gateway) or a custom target name.
+        #[arg(long, default_value = "local")]
+        target: String,
     },
 }
 
@@ -574,7 +578,7 @@ fn dispatch(command: Command, config: &config::Config) -> ExitCode {
         }
         Command::Scenario(scenario) => match scenario {
             Scenario::List => run_or_report(scenario_list),
-            Scenario::Run { name } => run_or_report(|| scenario_run(&name)),
+            Scenario::Run { name, target } => run_or_report(|| scenario_run(&name, &target)),
         },
         Command::LoadTest {
             scenario,
@@ -855,10 +859,10 @@ fn scenario_list() -> Result<ExitCode, CliError> {
     Ok(ExitCode::from(0))
 }
 
-/// Run a named scenario against the local environment.
-fn scenario_run(name: &str) -> Result<ExitCode, CliError> {
+/// Run a named scenario against a target environment.
+fn scenario_run(name: &str, target: &str) -> Result<ExitCode, CliError> {
     let runtime = Runtime::new().map_err(|e| CliError::Internal(format!("tokio runtime: {e}")))?;
-    match runtime.block_on(scenarios::runner::run_scenario(name)) {
+    match runtime.block_on(scenarios::runner::run_scenario(name, target)) {
         Ok(result) => {
             if result.success {
                 println!(
