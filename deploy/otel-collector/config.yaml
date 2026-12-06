@@ -21,7 +21,7 @@ extensions:
       enabled: true
       interval: 5s
       exporter_failure_threshold: 1
-  filestorage:
+  file_storage:
     directory: /var/lib/otelcol/data
 
 receivers:
@@ -42,7 +42,7 @@ exporters:
     sending_queue:
       enabled: true
       num_consumers: 4
-      queue_capacity: 10000
+      queue_size: 10000
       storage: file
     retry_on_failure:
       enabled: true
@@ -50,6 +50,7 @@ exporters:
 
 processors:
   batch:
+    send_batch_size: 512
     send_batch_max_size: 512
     timeout: 5s
   memory_limiter:
@@ -59,7 +60,6 @@ processors:
   transform/redact:
     error_mode: ignore
     trace_statements: []
-    span_statements: []
     log_statements:
       - context: log
         statements:
@@ -71,7 +71,7 @@ processors:
           - set(attributes["Cookie"], "[REDACTED]")
 
 service:
-  extensions: [health_check, filestorage]
+  extensions: [health_check, file_storage]
   pipelines:
     traces:
       receivers: [otlp]
