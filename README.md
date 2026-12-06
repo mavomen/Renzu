@@ -217,4 +217,5 @@ exporters and must target `4318`.
 - `docs/ARCHITECTURE.md` and `docs/decisions/` — architecture and ADRs.
 - `docs/LIMITATIONS.md` — what Renzu does not do.
 - `docs/runbooks/local-infrastructure.md` — ports, health checks, and smoke tests.
+- `docs/experiments/connection-pool-exhaustion.md` — published incident walkthrough.
 - `TODO.md` — maintainer-owned next actions (local file, not committed).

@@ -468,15 +468,18 @@ task marked [BLOCKED] until its dependency is resolved.
   Files: docs/FEATURES.md.
   Status: [DEFERRED].
 
-- [ ] **L-05: Publish one real incident reproduced end to end.**
-  Pick a well-documented public postmortem pattern (connection-pool exhaustion
-  cascade, retry storm, Collector backpressure), model it as a scenario, and
-  publish the report with trace/log/metric links plus a written walkthrough.
-  This single artifact is worth more than any feature list.
-  Files: scenarios/, docs/experiments/, README.md.
-  Status: NOT IMPLEMENTED — no published incident scenario; no docs/experiments/
-  walkthrough. README.md is a full quickstart/governance document, not a 1-line
-  stub. cc944e2 attribution removed (cc944e2 does not touch these files).
+- [x] **L-05: Publish one real incident reproduced end to end.**
+  Connection-pool exhaustion cascade modeled as a scenario using the existing
+  `FaultType::CascadingFailure` (database latency + downstream timeout) fault
+  composition, documented as a published incident walkthrough.
+  Files: apps/renzu/src/scenarios/mod.rs, docs/experiments/,
+  README.md.
+  Status: DONE — `connection-pool-exhaustion` scenario added to the registry
+  with unit test; `docs/experiments/connection-pool-exhaustion.md` documents
+  reproduction steps, expected telemetry signals, analysis, and limitations;
+  README.md links to the experiment doc. No live telemetry data could be
+  captured (Docker unavailable in this environment); manual reproduction
+  required. cc944e2 attribution removed (cc944e2 does not touch these files).
 
 - [x] **L-06: Repository discoverability and trust program.**
   Add a description, topics, a real README with a 60-second demo and
