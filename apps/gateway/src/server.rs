@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{info, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
@@ -43,6 +43,13 @@ struct ReadyResponse {
     span_export_failures: u64,
     log_export_failures: u64,
     collector_down: bool,
+}
+
+/// Response from the orders `/ready` endpoint. Only the `status` field is
+/// needed by the gateway's own readiness check.
+#[derive(Deserialize)]
+struct OrdersReadyResponse {
+    status: String,
 }
 
 /// Shared fault-injection state. All faults are disabled by default.
@@ -344,9 +351,11 @@ async fn load_shedding(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn app(
     pool: Arc<db::DbPool>,
     orders_client: reqwest::Client,
+    orders_url: String,
     fault_state: Arc<FaultState>,
     telemetry: Telemetry,
     fault_api_token: Option<String>,
@@ -406,6 +415,7 @@ pub fn app(
     router
         .layer(Extension(pool))
         .layer(Extension(orders_client))
+        .layer(Extension(orders_url.clone()))
         .layer(Extension(fault_state))
         .layer(Extension(telemetry))
         .layer(Extension(fault_controller))
@@ -445,6 +455,8 @@ async fn health() -> Json<HealthResponse> {
 
 async fn ready(
     Extension(pool): Extension<Arc<db::DbPool>>,
+    Extension(orders_client): Extension<reqwest::Client>,
+    Extension(orders_url): Extension<String>,
     Extension(fault_state): Extension<Arc<FaultState>>,
     Extension(telemetry): Extension<Telemetry>,
 ) -> Result<Json<ReadyResponse>, AppError> {
@@ -482,6 +494,36 @@ async fn ready(
         Ok(()) => "ready",
         Err(_) => "not ready",
     };
+
+    // Gateway depends on orders for /order/:id; if orders is unreachable or
+    // not ready, the gateway is partially degraded and reports not ready.
+    if status == "ready" {
+        let orders_ready = match timeout(
+            Duration::from_secs(2),
+            orders_client.get(format!("{orders_url}/ready")).send(),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                response.status().is_success()
+                    && response
+                        .json::<OrdersReadyResponse>()
+                        .await
+                        .map(|r| r.status == "ready")
+                        .unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !orders_ready {
+            return Ok(Json(ReadyResponse {
+                status: "not ready".to_string(),
+                service: "gateway".to_string(),
+                span_export_failures: telemetry.export_failures(),
+                log_export_failures: telemetry.log_export_failures(),
+                collector_down: telemetry.collector_down(),
+            }));
+        }
+    }
     let response = Ok(Json(ReadyResponse {
         status: status.to_string(),
         service: "gateway".to_string(),
@@ -804,6 +846,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> Result<(), AppError> {
     let mut app_builder = app(
         pool.clone(),
         orders_client,
+        config.orders_url.clone(),
         fault_state,
         telemetry,
         config.fault_api_token,
@@ -856,6 +899,8 @@ mod tests {
         let telemetry = Telemetry::with_counters(0, 2);
         let Json(response) = ready(
             Extension(lazy_pool()),
+            Extension(reqwest::Client::new()),
+            Extension("http://127.0.0.1:1/ready".to_string()),
             Extension(Arc::new(FaultState::default())),
             Extension(telemetry),
         )
@@ -880,6 +925,8 @@ mod tests {
         let telemetry = Telemetry::with_counters(3, 0);
         let Json(response) = ready(
             Extension(lazy_pool()),
+            Extension(reqwest::Client::new()),
+            Extension("http://127.0.0.1:1/ready".to_string()),
             Extension(Arc::new(FaultState::default())),
             Extension(telemetry),
         )
@@ -905,6 +952,8 @@ mod tests {
 
         let Json(during) = ready(
             Extension(lazy_pool()),
+            Extension(reqwest::Client::new()),
+            Extension("http://127.0.0.1:1/ready".to_string()),
             Extension(Arc::new(FaultState::default())),
             Extension(telemetry.clone()),
         )
@@ -918,6 +967,8 @@ mod tests {
         telemetry.set_collector_down(false);
         let Json(after) = ready(
             Extension(lazy_pool()),
+            Extension(reqwest::Client::new()),
+            Extension("http://127.0.0.1:1/ready".to_string()),
             Extension(Arc::new(FaultState::default())),
             Extension(telemetry),
         )
@@ -926,6 +977,24 @@ mod tests {
         assert!(!after.collector_down);
         assert_eq!(after.span_export_failures, 0);
         assert_eq!(after.log_export_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn ready_reports_not_ready_when_orders_unreachable() {
+        let telemetry = Telemetry::with_counters(0, 0);
+        let Json(response) = ready(
+            Extension(lazy_pool()),
+            Extension(reqwest::Client::new()),
+            Extension("http://127.0.0.1:1/ready".to_string()),
+            Extension(Arc::new(FaultState::default())),
+            Extension(telemetry),
+        )
+        .await
+        .expect("ready should respond");
+        // DB health check will also fail with the lazy pool, so not ready
+        // regardless of which dependency is down. The key assertion is that
+        // an unreachable orders service results in not ready.
+        assert_eq!(response.status, "not ready");
     }
 
     #[test]

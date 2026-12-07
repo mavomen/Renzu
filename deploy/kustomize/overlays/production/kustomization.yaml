@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+# Production overlay: production-appropriate resource limits and settings.
+# Images are pinned to specific tags (no :latest) via the base kustomization.
+
+images:
+  - name: ghcr.io/mavomen/gateway
+    newTag: "0.0.0"
+  - name: ghcr.io/mavomen/orders
+    newTag: "0.0.0"
+  - name: ghcr.io/mavomen/otel-collector
+    newTag: "0.0.0"

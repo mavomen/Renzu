@@ -403,11 +403,13 @@ async fn ready_endpoint_returns_ready() {
         .timeout(std::time::Duration::from_secs(1))
         .build()
         .expect("client");
+    let orders_url = "http://127.0.0.1:1/ready".to_string();
     let fault_state = Arc::new(gateway::server::FaultState::default());
     let telemetry = gateway::telemetry::Telemetry::init("info").expect("telemetry init");
     let router = gateway::server::app(
         pool,
         orders_client,
+        orders_url.clone(),
         fault_state,
         telemetry,
         Some(FAULT_API_TOKEN.to_string()),
@@ -503,6 +505,7 @@ fn app_with_telemetry(telemetry: Telemetry) -> Router {
         Arc::new(gateway::server::FaultState::default()),
         telemetry,
         Some(FAULT_API_TOKEN),
+        "http://127.0.0.1:1/ready".to_string(),
     )
 }
 
@@ -519,6 +522,7 @@ fn test_app_without_fault_api() -> Router {
         Arc::new(gateway::server::FaultState::default()),
         telemetry,
         None,
+        "http://127.0.0.1:1/ready".to_string(),
     )
 }
 
@@ -544,10 +548,12 @@ fn router_with_fault_token(
     fault_state: Arc<gateway::server::FaultState>,
     telemetry: Telemetry,
     token: Option<&str>,
+    orders_url: String,
 ) -> Router {
     gateway::server::app(
         pool,
         orders_client,
+        orders_url,
         fault_state,
         telemetry,
         token.map(str::to_string),
@@ -1425,6 +1431,7 @@ async fn fault_expires_after_ttl_without_delete() {
         Arc::new(gateway::server::FaultState::default()),
         telemetry.clone(),
         Some(FAULT_API_TOKEN),
+        "http://127.0.0.1:1/ready".to_string(),
     );
 
     let enable = Request::builder()
@@ -1519,6 +1526,7 @@ fn audit_log_records_fault_toggles() {
                 Arc::new(gateway::server::FaultState::default()),
                 telemetry,
                 Some(FAULT_API_TOKEN),
+                "http://127.0.0.1:1/ready".to_string(),
             );
 
             let enable = Request::builder()

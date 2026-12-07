@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-config
+  namespace: renzu
+data:
+  # Grafana configuration is provided through provisioning files mounted
+  # at /etc/grafana/provisioning. See deploy/grafana/provisioning/ for
+  # datasource and dashboard definitions.
+  grafana.ini: |
+    [server]
+    http_port = 3000
+
+    [security]
+    admin_user = ${GF_SECURITY_ADMIN_USER}
+    admin_password = ${GF_SECURITY_ADMIN_PASSWORD}
+
+    [auth.anonymous]
+    enabled = false

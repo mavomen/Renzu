@@ -4,31 +4,42 @@ groups:
       # --- SLI recording rules (F-021 / P-02) ---
       #
       # Computes service-level availability, latency p95, and request rate
-      # from the OTel metrics exported by the gateway (apps/gateway/src/metrics.rs).
+      # from the OTel metrics exported by the gateway (apps/gateway/src/metrics.rs)
+      # and the orders service (apps/orders/src/metrics.rs).
       #
-      # These rules run in Prometheus (scraping otel-collector:9464) and
-      # complement the offline `renzu sli` CLI which computes SLIs from saved
-      # RunReport files. Recording rules use a fixed 5m window; the CLI retains
+      # These rules run in Prometheus (scraping gateway:8080/metrics and
+      # orders:8081/metrics via the scrape jobs added in P-05) and complement
+      # the offline `renzu sli` CLI which computes SLIs from saved RunReport
+      # files. Recording rules use a fixed 5m window; the CLI retains
       # configurable windows for offline computation.
       #
       # Labels preserved: service.name. Labels http.method and http.status_code
       # are aggregated away to keep SLIs service-level (low-cardinality).
 
+      # --- Gateway SLIs (legacy renzu_http_* metric names) ---
+      #
+      # Gateway emits renzu_http_requests_total, renzu_http_request_errors_total,
+      # and renzu_http_request_duration_seconds (dual-emitted alongside OTel
+      # semantic names in P-05).
+
       # Availability SLI: 1 - (error_rate / total_rate) as a fraction in [0, 1].
       # Errors are requests with status code >= 400 (per metrics.rs definition).
+      # http.method and http.status_code are aggregated away by plain sum() to
+      # keep SLIs low-cardinality. service.name label is dropped by sum(); the
+      # offline `renzu sli` CLI retains per-service breakdown.
       - record: renzu_sli_availability
         expr: >
           1 - (
-            sum(rate(renzu_http_request_errors_total[5m])) by (service.name)
+            sum(rate(renzu_http_request_errors_total[5m]))
             /
-            sum(rate(renzu_http_requests_total[5m])) by (service.name)
+            sum(rate(renzu_http_requests_total[5m]))
           )
 
       # Latency p95 SLI: p95 request duration in seconds.
       - record: renzu_sli_latency_p95_seconds
         expr: >
           histogram_quantile(0.95,
-            sum by (le, service.name) (
+            sum by (le) (
               rate(renzu_http_request_duration_seconds_bucket[5m])
             )
           )
@@ -36,4 +47,27 @@ groups:
       # Request rate SLI: requests per second.
       - record: renzu_sli_request_rate
         expr: >
-          sum(rate(renzu_http_requests_total[5m])) by (service.name)
+          sum(rate(renzu_http_requests_total[5m]))
+
+      # --- Orders SLIs (OTel semantic-convention metric names) ---
+      #
+      # Orders emits http_server_duration (histogram), http_server_request_size
+      # (counter), and http_server_response_size (counter). Orders does not emit
+      # separate requests_total or request_errors_total counters, so its
+      # availability SLI cannot be computed from Prometheus metrics alone. The
+      # latency p95 SLI and request-rate proxy below use the duration histogram.
+
+      # Orders latency p95 SLI: p95 request duration in seconds.
+      - record: renzu_sli_orders_latency_p95_seconds
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le) (
+              rate(http_server_duration_bucket[5m])
+            )
+          )
+
+      # Orders request-rate proxy: request count derived from the duration
+      # histogram's count data point (orders emits no requests_total counter).
+      - record: renzu_sli_orders_request_rate
+        expr: >
+          sum(rate(http_server_duration_count[5m]))

@@ -1,18 +1,16 @@
 //! Scenario execution engine.
 //!
-//! Runs a registered scenario against the local observability environment.
-//! Faults are injected through the gateway's fault-control HTTP endpoints
-//! (bound to 127.0.0.1) and are always cleaned up, even if the scenario
-//! fails.
+//! Runs a registered scenario against a target observability environment.
+//! Faults are injected through the target's fault-control HTTP endpoints
+//! and are always cleaned up, even if the scenario fails.
 
 use crate::grafana;
 use crate::scenarios::{default_registry, FaultType, Scenario, ScenarioResult};
+use crate::target::{default_registry as target_default_registry, resolve_target, Target};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::Client;
 use std::time::{Duration, Instant};
-/// Base URL of the gateway fault-control API.
-const GATEWAY_BASE_URL: &str = "http://127.0.0.1:8080";
-/// Environment variable supplying the gateway's fault API bearer token.
+/// Environment variable supplying the fault API bearer token.
 const FAULT_TOKEN_ENV: &str = "RENZU_FAULT_API_TOKEN";
 /// Environment variable overriding the fault expiry timeout.
 const FAULT_TTL_ENV: &str = "RENZU_FAULT_TTL_SECONDS";
@@ -76,24 +74,27 @@ pub(crate) fn fault_ttl_seconds(workload_duration: Option<Duration>) -> Result<u
 fn fault_status_error(action: &str, path: &str, status: reqwest::StatusCode) -> String {
     match status {
         reqwest::StatusCode::UNAUTHORIZED => format!(
-            "failed to {action} fault at {path}: 401 Unauthorized; set {FAULT_TOKEN_ENV} to the gateway's fault API token"
+            "failed to {action} fault at {path}: 401 Unauthorized; set {FAULT_TOKEN_ENV} to the target's fault API token"
         ),
         reqwest::StatusCode::NOT_FOUND => format!(
-            "failed to {action} fault at {path}: 404 Not Found; the gateway fault API is disabled"
+            "failed to {action} fault at {path}: 404 Not Found; the target fault API is disabled"
         ),
         _ => format!("failed to {action} fault at {path}: {status}"),
     }
 }
 
-/// Run a named scenario against the local environment.
+/// Run a named scenario against a target environment.
 ///
 /// # Errors
-/// Returns an error if the scenario is not found in the registry.
-pub async fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
-    let registry = default_registry();
-    let scenario = registry
+/// Returns an error if the scenario or target is not found in the registry.
+pub async fn run_scenario(name: &str, target_name: &str) -> Result<ScenarioResult, String> {
+    let scenario_registry = default_registry();
+    let scenario = scenario_registry
         .find(name)
         .ok_or_else(|| format!("unknown scenario: {name}"))?;
+
+    let target_registry = target_default_registry();
+    let target = resolve_target(&target_registry, target_name)?;
 
     let start = Instant::now();
     let client = Client::builder()
@@ -123,9 +124,9 @@ pub async fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
 
     // Enable the fault (if any), run, then always clean up.
     let ttl_seconds = fault_ttl_seconds(None)?;
-    let enable_result = enable_fault(&client, scenario, ttl_seconds).await;
-    let run_result = run_scenario_body(&client, scenario).await;
-    let disable_result = disable_fault(&client, scenario).await; // cleanup always runs
+    let enable_result = enable_fault(&client, target, scenario, ttl_seconds).await;
+    let run_result = run_scenario_body(&client, target, scenario).await;
+    let disable_result = disable_fault(&client, target, scenario).await; // cleanup always runs
 
     // Close the annotation (best-effort).
     if let Some(id) = &annotation_id {
@@ -139,7 +140,7 @@ pub async fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
     let recovery_result = if matches!(scenario.fault, FaultType::CollectorUnavailable) {
         match disable_result.as_ref() {
             Ok(()) => {
-                let state = collector_ready_state(&client).await?;
+                let state = collector_ready_state(&client, target).await?;
                 if state.collector_down {
                     Err("collector-down fault still active after cleanup".to_string())
                 } else if state.status != "ready" {
@@ -179,16 +180,19 @@ pub async fn run_scenario(name: &str) -> Result<ScenarioResult, String> {
     }
 }
 
-/// Collector-down state reported by the gateway's `/ready` endpoint.
+/// Collector-down state reported by the target's `/ready` endpoint.
 struct CollectorReadyState {
     status: String,
     collector_down: bool,
 }
 
 /// Read the collector-down fault flag and readiness status from `/ready`.
-async fn collector_ready_state(client: &Client) -> Result<CollectorReadyState, String> {
+async fn collector_ready_state(
+    client: &Client,
+    target: &Target,
+) -> Result<CollectorReadyState, String> {
     let response = client
-        .get(format!("{GATEWAY_BASE_URL}/ready"))
+        .get(target.health_url())
         .send()
         .await
         .map_err(|e| format!("ready check failed: {e}"))?;
@@ -214,20 +218,24 @@ async fn collector_ready_state(client: &Client) -> Result<CollectorReadyState, S
     })
 }
 
-/// Execute the scenario body: for fault scenarios, verify the gateway
+/// Execute the scenario body: for fault scenarios, verify the target
 /// responds (with the expected fault behavior); for baseline, just check
-/// the gateway is up.
-async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), String> {
-    let health_url = format!("{GATEWAY_BASE_URL}/health");
+/// the target is up.
+async fn run_scenario_body(
+    client: &Client,
+    target: &Target,
+    scenario: &Scenario,
+) -> Result<(), String> {
+    let health_url = target.health_url();
     let response = client
         .get(&health_url)
         .send()
         .await
-        .map_err(|e| format!("gateway health check failed: {e}"))?;
+        .map_err(|e| format!("target health check failed: {e}"))?;
 
     if !response.status().is_success() {
         return Err(format!(
-            "gateway health check returned {}",
+            "target health check returned {}",
             response.status()
         ));
     }
@@ -236,7 +244,7 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
         FaultType::None => Ok(()),
         FaultType::DatabaseLatency(_) => {
             // Verify the fault is active by checking /db/health still responds
-            let db_url = format!("{GATEWAY_BASE_URL}/db/health");
+            let db_url = target.fault_url("/db/health");
             let _db_response = client
                 .get(&db_url)
                 .send()
@@ -246,7 +254,7 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
         }
         FaultType::DownstreamTimeout(_) => {
             // Verify downstream is reachable (may be slow due to timeout)
-            let order_url = format!("{GATEWAY_BASE_URL}/order/test");
+            let order_url = target.fault_url("/order/test");
             let _order_response = client
                 .get(&order_url)
                 .send()
@@ -255,18 +263,18 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
             Ok(())
         }
         FaultType::ControlledError(_) => {
-            // Controlled error: the gateway returns an error, which is expected
+            // Controlled error: the target returns an error, which is expected
             Ok(())
         }
         FaultType::CascadingFailure => {
             // Verify both DB and downstream are reachable
-            let db_url = format!("{GATEWAY_BASE_URL}/db/health");
+            let db_url = target.fault_url("/db/health");
             let _db_response = client
                 .get(&db_url)
                 .send()
                 .await
                 .map_err(|e| format!("database health check failed: {e}"))?;
-            let order_url = format!("{GATEWAY_BASE_URL}/order/test");
+            let order_url = target.fault_url("/order/test");
             let _order_response = client
                 .get(&order_url)
                 .send()
@@ -276,11 +284,11 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
         }
         FaultType::CollectorUnavailable => {
             // Telemetry export is blocked while the app still responds. The
-            // gateway must report both the active fault and degraded readiness;
+            // target must report both the active fault and degraded readiness;
             // a no-op here would let a placebo scenario pass.
-            let state = collector_ready_state(client).await?;
+            let state = collector_ready_state(client, target).await?;
             if !state.collector_down {
-                return Err("collector-down fault did not reach the gateway".to_string());
+                return Err("collector-down fault did not reach the target".to_string());
             }
             if state.status != "not ready" {
                 return Err(format!(
@@ -291,9 +299,9 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
             Ok(())
         }
         FaultType::DatabaseConnectionFailure => {
-            // Database connection failure: the gateway degrades, so /db/health
+            // Database connection failure: the target degrades, so /db/health
             // reports the database as unreachable while the app still responds.
-            let db_url = format!("{GATEWAY_BASE_URL}/db/health");
+            let db_url = target.fault_url("/db/health");
             let response = client
                 .get(&db_url)
                 .send()
@@ -309,28 +317,29 @@ async fn run_scenario_body(client: &Client, scenario: &Scenario) -> Result<(), S
     }
 }
 
-/// Enable a fault on the gateway via its fault-control endpoint.
+/// Enable a fault on the target via its fault-control endpoint.
 pub(crate) async fn enable_fault(
     client: &Client,
+    target: &Target,
     scenario: &Scenario,
     ttl_seconds: u64,
 ) -> Result<(), String> {
     match &scenario.fault {
         FaultType::None => Ok(()),
         FaultType::DatabaseLatency(_) => {
-            post_fault(client, "/faults/database-latency", ttl_seconds).await?;
+            post_fault(client, target, "/faults/database-latency", ttl_seconds).await?;
             Ok(())
         }
         FaultType::DownstreamTimeout(_) => {
-            post_fault(client, "/faults/downstream-timeout", ttl_seconds).await?;
+            post_fault(client, target, "/faults/downstream-timeout", ttl_seconds).await?;
             Ok(())
         }
         FaultType::ControlledError(msg) => {
             let body = format!(r#"{{"message":"{}"}}"#, msg);
             let response = client
-                .post(format!(
-                    "{GATEWAY_BASE_URL}/faults/controlled-error?ttl_seconds={ttl_seconds}&source=cli"
-                ))
+                .post(target.fault_url(&format!(
+                    "/faults/controlled-error?ttl_seconds={ttl_seconds}&source=cli"
+                )))
                 .header(AUTHORIZATION, fault_authorization()?)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
@@ -347,59 +356,66 @@ pub(crate) async fn enable_fault(
             Ok(())
         }
         FaultType::CascadingFailure => {
-            post_fault(client, "/faults/database-latency", ttl_seconds).await?;
-            post_fault(client, "/faults/downstream-timeout", ttl_seconds).await?;
+            post_fault(client, target, "/faults/database-latency", ttl_seconds).await?;
+            post_fault(client, target, "/faults/downstream-timeout", ttl_seconds).await?;
             Ok(())
         }
         FaultType::CollectorUnavailable => {
-            post_fault(client, "/faults/otel-collector", ttl_seconds).await?;
+            post_fault(client, target, "/faults/otel-collector", ttl_seconds).await?;
             Ok(())
         }
         FaultType::DatabaseConnectionFailure => {
-            post_fault(client, "/faults/database-connection", ttl_seconds).await?;
+            post_fault(client, target, "/faults/database-connection", ttl_seconds).await?;
             Ok(())
         }
     }
 }
 
-/// Disable (clean up) a fault on the gateway.
-pub(crate) async fn disable_fault(client: &Client, scenario: &Scenario) -> Result<(), String> {
+/// Disable (clean up) a fault on the target.
+pub(crate) async fn disable_fault(
+    client: &Client,
+    target: &Target,
+    scenario: &Scenario,
+) -> Result<(), String> {
     match &scenario.fault {
         FaultType::None => Ok(()),
         FaultType::DatabaseLatency(_) => {
-            delete_fault(client, "/faults/database-latency").await?;
+            delete_fault(client, target, "/faults/database-latency").await?;
             Ok(())
         }
         FaultType::DownstreamTimeout(_) => {
-            delete_fault(client, "/faults/downstream-timeout").await?;
+            delete_fault(client, target, "/faults/downstream-timeout").await?;
             Ok(())
         }
         FaultType::ControlledError(_) => {
-            delete_fault(client, "/faults/controlled-error").await?;
+            delete_fault(client, target, "/faults/controlled-error").await?;
             Ok(())
         }
         FaultType::CascadingFailure => {
-            let _ = delete_fault(client, "/faults/database-latency").await;
-            let _ = delete_fault(client, "/faults/downstream-timeout").await;
+            let _ = delete_fault(client, target, "/faults/database-latency").await;
+            let _ = delete_fault(client, target, "/faults/downstream-timeout").await;
             Ok(())
         }
         FaultType::CollectorUnavailable => {
-            delete_fault(client, "/faults/otel-collector").await?;
+            delete_fault(client, target, "/faults/otel-collector").await?;
             Ok(())
         }
         FaultType::DatabaseConnectionFailure => {
-            delete_fault(client, "/faults/database-connection").await?;
+            delete_fault(client, target, "/faults/database-connection").await?;
             Ok(())
         }
     }
 }
 
 /// POST to a fault-control endpoint to enable a fault.
-async fn post_fault(client: &Client, path: &str, ttl_seconds: u64) -> Result<(), String> {
+async fn post_fault(
+    client: &Client,
+    target: &Target,
+    path: &str,
+    ttl_seconds: u64,
+) -> Result<(), String> {
     let response = client
-        .post(format!(
-            "{GATEWAY_BASE_URL}{path}?ttl_seconds={ttl_seconds}&source=cli"
-        ))
+        .post(target.fault_url(&format!("{path}?ttl_seconds={ttl_seconds}&source=cli")))
         .header(AUTHORIZATION, fault_authorization()?)
         .send()
         .await
@@ -411,9 +427,9 @@ async fn post_fault(client: &Client, path: &str, ttl_seconds: u64) -> Result<(),
 }
 
 /// DELETE from a fault-control endpoint to disable a fault.
-async fn delete_fault(client: &Client, path: &str) -> Result<(), String> {
+async fn delete_fault(client: &Client, target: &Target, path: &str) -> Result<(), String> {
     let response = client
-        .delete(format!("{GATEWAY_BASE_URL}{path}?source=cli"))
+        .delete(target.fault_url(&format!("{path}?source=cli")))
         .header(AUTHORIZATION, fault_authorization()?)
         .send()
         .await
@@ -456,6 +472,17 @@ mod tests {
     static TOKEN_ENV_LOCK: Mutex<()> = Mutex::new(());
     static TTL_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    #[allow(dead_code)]
+    fn test_target() -> Target {
+        Target {
+            name: "test".to_string(),
+            base_url: "http://127.0.0.1:9999".to_string(),
+            fault_kinds: vec!["database-latency".to_string()],
+            health_endpoint: "/health".to_string(),
+            metrics_endpoint: None,
+        }
+    }
+
     #[test]
     fn fault_authorization_reads_configured_token() {
         let _guard = TOKEN_ENV_LOCK.lock().unwrap();
@@ -465,7 +492,7 @@ mod tests {
         assert_eq!(header.to_str().unwrap(), "Bearer local-token");
         match previous {
             Some(value) => std::env::set_var(FAULT_TOKEN_ENV, value),
-            None => std::env::remove_var(FAULT_TOKEN_ENV),
+            None => std::env::remove_var(FAULT_TTL_ENV),
         }
     }
 
@@ -481,7 +508,7 @@ mod tests {
         assert!(error.contains(FAULT_TOKEN_ENV), "unexpected error: {error}");
         match previous {
             Some(value) => std::env::set_var(FAULT_TOKEN_ENV, value),
-            None => std::env::remove_var(FAULT_TOKEN_ENV),
+            None => std::env::remove_var(FAULT_TTL_ENV),
         }
     }
 
@@ -551,15 +578,15 @@ mod tests {
 
     #[test]
     fn run_scenario_attempts_cleanup_without_panicking_when_body_fails() {
-        // No gateway is running, so every gateway call fails. `run_scenario`
+        // No target is running, so every target call fails. `run_scenario`
         // builds its own client internally; connection is refused immediately.
         // The runner must still attempt cleanup (disable_fault) and return an
         // error rather than panicking, even though the run body fails.
         let runtime = Runtime::new().expect("tokio runtime");
-        let result = runtime.block_on(run_scenario("db-connection-failure"));
+        let result = runtime.block_on(run_scenario("db-connection-failure", "local"));
         assert!(
             result.is_err(),
-            "expected error when gateway is unreachable, got {:?}",
+            "expected error when target is unreachable, got {:?}",
             result
         );
     }

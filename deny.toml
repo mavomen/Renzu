@@ -1,0 +1,13 @@
+# cargo-deny configuration for the Renzu repository.
+# Required by the `cargo-deny` CI job (.github/workflows/ci.yml).
+# See https://github.com/EmbarkStudios/cargo-deny for documentation.
+
+[version]
+version = 1
+
+[[check]]
+deny = []
+
+[[check.vulnerability]]
+fix = true
+audit = true
