@@ -82,7 +82,7 @@ task marked [BLOCKED] until its dependency is resolved.
 
 ## Phase 2: Hardening (P1, target ~6-8 weeks)
 
-- [ ] **H-01: Replace the blocking load generator with an async, open-loop generator.**
+- [x] **H-01: Replace the blocking load generator with an async, open-loop generator.**
   Current loadgen uses reqwest::blocking plus std::thread. Rewrite on Tokio.
   Record latency in an HdrHistogram with coordinated-omission correction. A
   closed-loop generator under-reports tail latency exactly when a fault makes
@@ -138,7 +138,7 @@ task marked [BLOCKED] until its dependency is resolved.
   at startup; `renzu config validate` prints a secret-redacted summary.
   cc944e2 attribution removed (cc944e2 does not touch lib.rs).
 
-- [ ] **H-05: Secrets management.**
+- [x] **H-05: Secrets management.**
   No default credentials outside the local profile; secrets via env/file
   (*_FILE convention) and Docker/Kubernetes secrets; the local profile generates
   random credentials into a git-ignored .env on first `renzu up`. Add gitleaks
@@ -193,7 +193,7 @@ task marked [BLOCKED] until its dependency is resolved.
   JSON. The Collector, Prometheus, Loki, and Grafana are all scrape targets; the
   `renzu` CLI emits self-metrics via OTLP to the Collector.
 
-- [ ] **H-09: Production-grade storage.**
+- [x] **H-09: Production-grade storage.**
   Jaeger on a persistent backend (Badger locally; Elasticsearch/OpenSearch or
   Tempo remotely) or migrate to Tempo. Prometheus retention and volume sizing
   documented. Loki on object storage in the remote profile.
@@ -294,7 +294,7 @@ task marked [BLOCKED] until its dependency is resolved.
   (`renzu-sli.yml`, `renzu-slo.yml`, `renzu-meta.yml`) are referenced in
   `prometheus.yml`. P-04 is unblocked; F-019 (Profiling) is DONE.
 
-- [ ] **P-06: Jaeger / Tempo decision and hardening.**
+- [x] **P-06: Jaeger / Tempo decision and hardening.**
   Decide before investing in Jaeger storage tuning: stay on Jaeger (persistent
   backend, v2 if still supported) or migrate to Tempo. Tail sampling in the
   Collector (requires agent-then-gateway topology). Span attribute conventions
@@ -368,7 +368,7 @@ task marked [BLOCKED] until its dependency is resolved.
   orchestration. cc944e2 attribution removed (cc944e2 does not touch
   docs/decisions/).
 
-- [ ] **ADR-02: Metrics path.**
+- [x] **ADR-02: Metrics path.**
   Collector export (:9464) vs Prometheus scraping vs both.
   Recommendation: services push OTLP to the Collector (single ingest point,
   consistent with conventions); Prometheus scrapes the Collector's exporter;
@@ -379,7 +379,7 @@ task marked [BLOCKED] until its dependency is resolved.
   Status: VERIFIED — docs/decisions/0002-log-backend.md exists, Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
 
-- [ ] **ADR-03: Report storage.**
+- [x] **ADR-03: Report storage.**
   Per-run JSON files in ./reports/ vs something queryable.
   Recommendation: keep JSON as the canonical, versioned, human-diffable format
   (schema in docs/); add an optional SQLite index later for comparison queries.
@@ -393,7 +393,7 @@ task marked [BLOCKED] until its dependency is resolved.
   0006-trace-backend, 0007-local-compose-opt-in, 0008-sli-slo-tooling);
   content topics are partially aligned but not 1:1.
 
-- [ ] **ADR-04: Minimum supported Rust toolchain.**
+- [x] **ADR-04: Minimum supported Rust toolchain.**
   Pin for CI and releases, and declare an explicit rust-version (MSRV) in
   Cargo.toml that is tested in one CI job. Decide whether library crates promise
   an MSRV or only the binary does. Blocks H-10.
@@ -401,7 +401,7 @@ task marked [BLOCKED] until its dependency is resolved.
   Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0008, all Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
 
-- [ ] **ADR-05: Log pipeline.**
+- [x] **ADR-05: Log pipeline.**
   Native OTLP logs vs file scraping (Fluent Bit/Vector).
   Recommendation: native OTLP from services; shipper-based collection only for
   third-party containers. Blocks F-013-02, P-07.
@@ -409,7 +409,7 @@ task marked [BLOCKED] until its dependency is resolved.
   Status: VERIFIED — docs/decisions/ exists with ADRs 0001-0008, all Status: Accepted.
   cc944e2 attribution removed (cc944e2 does not touch docs/decisions/).
 
-- [ ] **ADR-06: Trace backend.**
+- [x] **ADR-06: Trace backend.**
   Stay on Jaeger vs move to Tempo.
   Recommendation: decide before investing in Jaeger storage tuning. Tempo
   (object-storage-backed, TraceQL, tight Grafana integration) is the simpler
@@ -449,7 +449,7 @@ task marked [BLOCKED] until its dependency is resolved.
   warnings`, `cargo test --workspace` (including target and runner unit tests).
   cc944e2 attribution removed (cc944e2 does not touch these files).
 
-- [ ] **L-03: F-025 (AI-assisted incident assistant), re-scoped.**
+- [x] **L-03: F-025 (AI-assisted incident assistant), re-scoped.**
   A model reading a Renzu report plus linked traces and logs to suggest a
   diagnosis. Must be an optional plugin with no telemetry leaving the machine by
   default, and its output must be treated as a hypothesis, not a finding. Do not
