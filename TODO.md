@@ -559,14 +559,17 @@ task marked [BLOCKED] until its dependency is resolved.
 
   Status: DONE — audit complete; F-003 and F-008 remain DONE with green E2E proofs (`e2e-trace-visualization.sh`, `e2e-incident-journey.sh`), F-019 kept DONE (doc-only scope accepted in its known limitation). The current e2e red CI is due to an h-07 batch processor config regression (`send_batch_max_size` without matching `send_batch_size`), not missing feature verification. cc944e2 attribution removed (cc944e2 does not touch docs/FEATURES.md).
 
-- [ ] **V-05: Publish benchmark methodology.**
+- [x] **V-05: Publish benchmark methodology.**
   Every benchmark in docs/profiling.md must state hardware, versions, workload
   shape (open-loop rate), warm-up, repetitions and raw data so others can
   reproduce it. Avoid single-run headline numbers.
   Files: docs/profiling.md, docs/FEATURES.md.
-  Status: NOT IMPLEMENTED — no docs/profiling.md benchmark methodology found;
-  no published benchmark data. cc944e2 attribution removed (cc944e2 does not
-  touch docs/profiling.md).
+  Status: DONE — `docs/profiling.md` now has a "Benchmark Methodology (V-05)"
+  section documenting required benchmark fields (hardware, software, workload
+  shape, warm-up, repetitions, raw data, reporting), reproducible command
+  templates for `renzu load-test`, `renzu measure-overhead`, and `renzu
+  scenario run`/`renzu compare`, and an example result format. cc944e2
+  attribution removed (cc944e2 does not touch docs/profiling.md).
 
 - [x] **V-06: Add a limitations page.**
   docs/LIMITATIONS.md stating what Renzu does not do: not a production
