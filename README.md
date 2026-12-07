@@ -1,5 +1,7 @@
 # Renzu Observability
 
+[![CI](https://github.com/mavomen/renzu/actions/workflows/ci.yml/badge.svg)](https://github.com/mavomen/renzu/actions/workflows/ci.yml)
+
 Renzu is a local-first observability laboratory for reproducing and investigating
 failures in a small distributed system. Two Rust/Axum services emit OpenTelemetry
 traces, metrics, and logs through a Collector into Tempo, Prometheus, and Loki.
@@ -7,6 +9,14 @@ A `renzu` CLI drives scenarios, load tests, reports, and the local environment.
 
 This is an MVP at `v0.0.0`. It is a development lab, not a production monitoring
 platform. There are no releases or published images.
+
+## Governance
+
+- [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — what Renzu does not do
+- [docs/competitive-positioning.md](docs/competitive-positioning.md) — what Renzu does and does not compete on
+- [SECURITY.md](SECURITY.md) — security reporting channel and fault API threat model
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contributor workflow and architectural decision process
+- [docs/THIRD-PARTY-LICENSES.md](docs/THIRD-PARTY-LICENSES.md) — third-party image licenses
 
 ## What you can do with it
 
@@ -205,5 +215,7 @@ exporters and must target `4318`.
 - `docs/PRD.md` — product requirements.
 - `docs/FEATURES.md` — feature backlog, status, and verification notes.
 - `docs/ARCHITECTURE.md` and `docs/decisions/` — architecture and ADRs.
+- `docs/LIMITATIONS.md` — what Renzu does not do.
 - `docs/runbooks/local-infrastructure.md` — ports, health checks, and smoke tests.
+- `docs/experiments/connection-pool-exhaustion.md` — published incident walkthrough.
 - `TODO.md` — maintainer-owned next actions (local file, not committed).
