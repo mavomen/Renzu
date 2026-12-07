@@ -148,7 +148,7 @@ task marked [BLOCKED] until its dependency is resolved.
   git-ignored `.env` on `renzu up`; `renzu up` invokes it; gitleaks added to CI
   with a scoped allowlist; `*_FILE` convention documented in compose.yaml.
 
-- [ ] **H-06: Graceful shutdown.**
+- [x] **H-06: Graceful shutdown.**
   SIGTERM drains in-flight requests (axum with_graceful_shutdown), then shuts
   down tracer/meter/logger providers with a bounded timeout and closes the DB
   pool. Separate liveness vs readiness.
@@ -684,10 +684,13 @@ approved committing this backlog file.
 - [x] **RV-09: ARCHITECTURE stale sections.**
   Status: RESOLVED — §10 markers updated (verification claims aligned with code), §9 TBDs resolved for Accepted ADRs (0001-0006), §3.5 updated with TTL/audit fault-endpoint behavior.
 
-- [ ] **RV-10: TODO housekeeping is stale.**
-  Status: CONFIRMED BY DOC INSPECTION; maintainer-only cleanup.
-  V-01, V-10, L-05, L-06, V-09, and ADR numbering contain claims contradicted by
-  current repo state. Maintainer-only cleanup; do not touch without instruction.
+- [x] **RV-10: TODO housekeeping is stale.**
+  Status: DONE — cleaned stale claims contradicted by current repo state:
+  V-01 body (Loki/Collector logs pipeline confirmed in place), V-09 and V-10
+  marked DONE (docs/competitive-positioning.md and ci.yml e2e job exist),
+  L-05 README claim fixed (README.md is full, not 1-line), ADR numbering
+  corrected to 0001-0008 (0007-local-compose-opt-in, 0008-sli-slo-tooling
+  added). cc944e2 attribution removed (cc944e2 does not touch TODO.md).
 
 ### Evidence-quality notes
 
