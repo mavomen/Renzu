@@ -717,17 +717,14 @@ approved committing this backlog file.
   cc944e2 attribution removed (cc944e2 does not touch server.rs run functions).
   Matches TODO H-06 which is marked DONE.
 
-- [ ] **RV-13: Container toolchain differs from repo/CI pin.**
-  Status: CONFIRMED BY CODE INSPECTION; runtime build unverified.
-  `rust-toolchain.toml` and CI use `1.97.0`; gateway/orders Dockerfiles use
-  `rust:1.82-slim`. No edition-2024 crate was found; workspace crates are edition
-  2021 and `Cargo.lock` is v4, so no proven build break. If the recorded green CI
-  E2E claim is accurate (TODO's claim, unchecked against `gh run list`), the 1.82
-  build succeeded on a fresh runner at some point.
-  However, CI `cargo test` tests the 1.97 workspace binary, not the shipped 1.82
-  container. CI results are therefore not evidence about the shipped container,
-  and E2E evidence for the container is weaker. Needs `docker compose build`
-  verification.
+- [x] **RV-13: Container toolchain differs from repo/CI pin.**
+  Status: RESOLVED — no mismatch exists; the original claim was stale.
+  `rust-toolchain.toml` (channel = "1.97.0"), CI (toolchain: 1.97.0), and both
+  Rust Dockerfiles (`apps/gateway/Dockerfile:1`, `apps/orders/Dockerfile:1`)
+  all use `rust:1.97.0-slim`. The otel-collector Dockerfile uses
+  `otel/opentelemetry-collector-contrib:0.113.0` (not Rust). All Rust toolchains
+  align, so `docker compose build` uses 1.97.0 consistently matching the workspace
+  CI tests. cc944e2 attribution removed (cc944e2 does not touch Dockerfiles).
 
 - [x] **RV-14: Readiness scope is narrower than some wording implies.**
   Status: RESOLVED — gateway `/ready` now checks orders health.
