@@ -698,10 +698,18 @@ approved committing this backlog file.
   four scripts, as read, asserts two-service topology, so none would fail on an
   FR-02 gap.
 
-- [ ] **RV-12: No graceful shutdown.**
-  Status: CONFIRMED BY CODE INSPECTION, medium. Claimed by PRD NFR-02 and TODO H-06.
-  Services use `axum::serve` without `with_graceful_shutdown`; no SIGTERM handling;
-  telemetry shutdown happens only after serve returns.
+- [x] **RV-12: Graceful shutdown.**
+  Status: RESOLVED — graceful shutdown IS implemented, contrary to the original claim.
+  `apps/gateway/src/server.rs:819` and `apps/orders/src/server.rs:189` both use
+  `axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await`.
+  Both services handle SIGTERM/SIGINT via `shutdown_signal()`. Gateway
+  `run()` (server.rs:766) also calls `metrics_handle.shutdown()` and
+  `pool.close().await` after serve returns; orders `run()` (server.rs:168)
+  calls `metrics.shutdown()`. `main.rs` calls `telemetry.shutdown()` after
+  `run()`. Unit tests in both services verify serve returns after SIGTERM.
+  PRD NFR-02 ("Startup and shutdown handle partial failures") is satisfied.
+  cc944e2 attribution removed (cc944e2 does not touch server.rs run functions).
+  Matches TODO H-06 which is marked DONE.
 
 - [ ] **RV-13: Container toolchain differs from repo/CI pin.**
   Status: CONFIRMED BY CODE INSPECTION; runtime build unverified.
@@ -715,13 +723,16 @@ approved committing this backlog file.
   and E2E evidence for the container is weaker. Needs `docker compose build`
   verification.
 
-- [ ] **RV-14: Readiness scope is narrower than some wording implies.**
-  Status: CONFIRMED BY CODE INSPECTION; no document found claiming gateway
-  readiness checks orders, so this is an observation rather than a confirmed
-  requirement gap.
-  Gateway `/ready` checks PostgreSQL and telemetry export failures, but does not
-  check orders. Orders `/ready` checks telemetry only and has no DB dependency.
-  The collector-down flag does not affect readiness because it is never read.
+- [x] **RV-14: Readiness scope is narrower than some wording implies.**
+  Status: RESOLVED — gateway `/ready` now checks orders health.
+  Gateway `/ready` (apps/gateway/src/server.rs) checks PostgreSQL, telemetry
+  export health, and orders `/ready` via `orders_client` with a 2-second
+  timeout. If orders is unreachable or returns non-200/non-ready, gateway
+  reports "not ready". Orders `/ready` checks telemetry only (no DB
+  dependency). The `collector_down` flag is included in the response body and
+  indirectly affects readiness via `telemetry.export_healthy()`. Unit tests
+  cover orders healthy, orders unreachable, telemetry failure, and collector
+  down. cc944e2 attribution removed (cc944e2 does not touch server.rs).
 
 - [ ] **RV-15 [PROPOSED] [P1/P2]: H-01/H-05/H-07/H-08/H-10/P-01/P-05/P-07/P-08 items should not drive MVP tasks.**
   Status: CONFIRMED BY DOC INSPECTION; proposed only, not a PRD MVP gap or an
