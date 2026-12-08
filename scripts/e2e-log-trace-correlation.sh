@@ -149,7 +149,8 @@ def normalize_span_id(value):
     return raw.lower()
 
 
-def service_name(batch):
+def service_name_for_scope(batch, scope_span):
+    # Check resource attributes first (apply to the whole batch).
     for attribute in batch.get("resource", {}).get("attributes", []):
         if attribute.get("key") == "service.name":
             value = attribute_value(attribute)
@@ -157,12 +158,9 @@ def service_name(batch):
                 return value
     # Tempo may omit resource attributes in its trace response. Both services
     # name their tracer after the service, so the instrumentation scope is a
-    # reliable fallback discriminator.
-    for scope_span in batch.get("scopeSpans", []):
-        name = scope_span.get("scope", {}).get("name", "")
-        if name:
-            return name
-    return ""
+    # reliable fallback discriminator. Determined per-scopeSpan because a
+    # single batch can contain scopeSpans from multiple services.
+    return scope_span.get("scope", {}).get("name", "")
 
 
 route = f"/order/{probe}"
@@ -170,8 +168,8 @@ gateway_span = None
 orders_span = None
 trace_matched = False
 for batch in data.get("batches", []):
-    service = service_name(batch)
     for scope_span in batch.get("scopeSpans", []):
+        service = service_name_for_scope(batch, scope_span)
         for span in scope_span.get("spans", []):
             if normalize_trace_id(span.get("traceId", "")) != trace_id:
                 continue

@@ -694,15 +694,16 @@ approved committing this backlog file.
 
 ### Evidence-quality notes
 
-- [ ] **RV-11: E2E assertions are narrower than some claims.**
-  Status: CONFIRMED BY SCRIPT INSPECTION; not runtime verified.
-  Trace visualization submits a synthetic trace directly to Tempo and asserts any
-  timed span. Log/trace correlation is stronger but proves one traced request,
-  not two-service topology. Metrics/report checks a positive counter and schema
-  v1 report; it does not assert references resolve. Incident journey asserts p95
-  delta, compare output, cleanup, and any trace in the time window. None of the
-  four scripts, as read, asserts two-service topology, so none would fail on an
-  FR-02 gap.
+- [x] **RV-11: E2E assertions are narrower than some claims.**
+  Status: RESOLVED — assertions strengthened and runtime verified against live Compose stack.
+  e2e-metrics-report.sh now asserts telemetry_references trace IDs resolve in Tempo.
+  e2e-incident-journey.sh now asserts two-service topology (gateway + orders spans,
+  orders parented to gateway). e2e-trace-visualization.sh header clarifies it tests
+  Tempo directly with synthetic data (app instrumentation covered by
+  e2e-log-trace-correlation.sh). Fixed per-batch service classification bug in both
+  scripts so scopeSpans from multiple services in one batch are classified correctly.
+  All four E2E scripts pass against a live stack: trace-visualization,
+  log-trace-correlation, metrics-report, incident-journey.
 
 - [x] **RV-12: Graceful shutdown.**
   Status: RESOLVED — graceful shutdown IS implemented, contrary to the original claim.
