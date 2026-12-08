@@ -1,0 +1,49 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: renzu
+
+resources:
+  - namespace.yaml
+  - renzu-secrets.yaml
+  - configmaps/tempo-config.yaml
+  - configmaps/alertmanager-config.yaml
+  - configmaps/otel-collector-config.yaml
+  - configmaps/loki-config.yaml
+  - configmaps/prometheus-config.yaml
+  - configmaps/grafana-config.yaml
+  - deployments/gateway.yaml
+  - deployments/orders.yaml
+  - deployments/otel-collector.yaml
+  - deployments/tempo.yaml
+  - deployments/prometheus.yaml
+  - deployments/grafana.yaml
+  - deployments/loki.yaml
+  - deployments/postgres.yaml
+  - deployments/alertmanager.yaml
+  - deployments/cadvisor.yaml
+  - deployments/node-exporter.yaml
+  - services/gateway.yaml
+  - services/orders.yaml
+  - services/otel-collector.yaml
+  - services/tempo.yaml
+  - services/prometheus.yaml
+  - services/grafana.yaml
+  - services/loki.yaml
+  - services/postgres.yaml
+  - services/alertmanager.yaml
+  - pvcs/postgres-data.yaml
+  - pvcs/loki-data.yaml
+  - pvcs/tempo-data.yaml
+  - pvcs/otelcol-data.yaml
+
+images:
+  - name: ghcr.io/mavomen/gateway
+    newName: ghcr.io/mavomen/gateway
+    newTag: "0.0.0"
+  - name: ghcr.io/mavomen/orders
+    newName: ghcr.io/mavomen/orders
+    newTag: "0.0.0"
+  - name: ghcr.io/mavomen/otel-collector
+    newName: ghcr.io/mavomen/otel-collector
+    newTag: "0.0.0"

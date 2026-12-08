@@ -21,6 +21,8 @@ extensions:
       enabled: true
       interval: 5s
       exporter_failure_threshold: 1
+  file_storage:
+    directory: /var/lib/otelcol/data
 
 receivers:
   otlp:
@@ -37,22 +39,49 @@ exporters:
     endpoint: 0.0.0.0:9464
   loki:
     endpoint: http://loki:3100/loki/api/v1/push
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 10000
+      storage: file
+    retry_on_failure:
+      enabled: true
+      max_interval: 120s
 
 processors:
   batch:
+    send_batch_size: 512
+    send_batch_max_size: 512
+    timeout: 5s
+  memory_limiter:
+    limit_mib: 512
+    spike_limit_mib: 256
+    check_interval: 1s
+  transform/redact:
+    error_mode: ignore
+    trace_statements: []
+    log_statements:
+      - context: log
+        statements:
+          - set(attributes["password"], "[REDACTED]")
+          - set(attributes["token"], "[REDACTED]")
+          - set(attributes["secret"], "[REDACTED]")
+          - set(attributes["api_key"], "[REDACTED]")
+          - set(attributes["Authorization"], "[REDACTED]")
+          - set(attributes["Cookie"], "[REDACTED]")
 
 service:
-  extensions: [health_check]
+  extensions: [health_check, file_storage]
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter]
       exporters: [otlphttp]
     metrics:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter]
       exporters: [prometheus]
     logs:
       receivers: [otlp]
-      processors: [batch]
+      processors: [batch, memory_limiter, transform/redact]
       exporters: [loki]

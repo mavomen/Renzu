@@ -36,6 +36,48 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  # Secret scanning. Scoped via .gitleaks.toml so documented example
+  # credentials (.env.example) and local-only CI test tokens (ci.yml) are not
+  # flagged. This job is separate from `checks` so it never blocks it.
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run gitleaks secret scan
+        uses: zricethezav/gitleaks-action@v2
+        with:
+          config: .gitleaks.toml
+
+  # Validate observability infrastructure config: Prometheus config + rules,
+  # and Grafana dashboard JSON. Never blocks the `checks` job.
+  config-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Prometheus config syntax
+        run: |
+          if command -v promtool >/dev/null 2>&1; then
+            promtool check config deploy/prometheus/prometheus.yml
+          else
+            python3 -c "import yaml,sys; yaml.safe_load(open('deploy/prometheus/prometheus.yml')); print('prometheus.yml parses')"
+          fi
+
+      - name: Validate Prometheus alerting/recording rules
+        run: |
+          if command -v promtool >/dev/null 2>&1; then
+            for f in deploy/prometheus/rules/*.yml; do promtool check rules "$f"; done
+          else
+            python3 -c "import yaml,sys; yaml.safe_load(open('deploy/prometheus/rules/renzu-meta.yml')); print('rules parse as YAML')"
+          fi
+
+      - name: Validate Grafana dashboard JSON
+        run: |
+          for f in deploy/grafana/dashboards/*.json; do python3 -m json.tool "$f" >/dev/null && echo "$f valid JSON"; done
+
   # Fast lane on pushes and PRs; full suite on nightly and manual dispatch.
   # Keep the check name stable because it is required by branch protection.
   e2e:
@@ -46,6 +88,7 @@ jobs:
     env:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
+      RENZU_FAULT_API_TOKEN: local-fault-token
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,3 +134,29 @@ jobs:
       - name: Stop local infrastructure
         run: docker compose -f compose.yaml -f compose.local.yaml down -v
         if: always()
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v1
+        with:
+          command: check
+
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@0.23.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'

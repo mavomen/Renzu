@@ -43,6 +43,18 @@ The example values are `admin` / `admin`, documented as local-only. `.env` is
 ignored by Git. Outside the local lab, provide different values through the
 environment or a secret manager.
 
+### Fault-control API token
+
+The gateway registers `/faults/*` only when `RENZU_FAULT_API_TOKEN` is set to a
+non-blank value. Unset or blank means the routes are absent and requests receive
+404. Compose supplies the documented local-only value `local-fault-token` so the
+scenario scripts work; the host-side `renzu` CLI and E2E scripts export the same
+value. Enabled fault requests must carry `Authorization: Bearer <token>`; a
+missing or wrong token receives 401 with `WWW-Authenticate: Bearer`.
+
+The service-level default remains disabled. Do not reuse the local token outside
+the loopback lab.
+
 ### PostgreSQL host port publication
 
 The base Compose file does not publish PostgreSQL to the host. Inter-service
@@ -126,21 +138,28 @@ All healthchecks use `interval: 10s`, `timeout: 3s`, `retries: 3`, `start_period
 `GET /ready` on the gateway (`:8080`) and orders (`:8081`) reports `not ready`
 when telemetry export has failed. It checks both span and log export failures;
 the gateway also checks database connectivity and injected faults. The response
-includes cumulative counters:
+includes cumulative counters and, on the gateway, the injected collector fault:
 
 ```json
 {
   "status": "ready",
-  "service": "orders",
+  "service": "gateway",
   "span_export_failures": 0,
-  "log_export_failures": 0
+  "log_export_failures": 0,
+  "collector_down": false
 }
 ```
 
 A non-zero counter remains until the process restarts, so `/ready` stays
-degraded after an export outage. Inspect
+degraded after a genuine export outage. Inspect
 `docker compose -f compose.yaml -f compose.local.yaml logs <service>` for
 `Export.Failed.Exhausted`, `BatchLogProcessor`, or `BatchSpanProcessor` warnings.
+
+`collector_down: true` means the injected `otel-collector-down` fault is active:
+span and log exporters refuse to send telemetry and `/ready` reports "not ready"
+while `/health` stays healthy. Unlike a genuine outage, the injected fault does
+not increment the counters, so `DELETE /faults/otel-collector` restores export
+and readiness without a restart.
 
 Startup failures produce actionable diagnostics via `docker compose logs <service>`.
 
@@ -332,6 +351,21 @@ Configuration:
   `http://otel-collector:4318/v1/traces` for both services. The log endpoint is
   derived by replacing `/v1/traces` with `/v1/logs`. Port `4317` is the
   Collector's gRPC receiver and must not be used with the HTTP exporter.
+- `RENZU_FAULT_API_TOKEN` (unset by default) enables and protects the gateway
+  fault API. Compose and the host-side CLI scripts set it to the local-only
+  value described above.
+- `RENZU_FAULT_TTL_SECONDS` (unset by default) overrides the expiry timeout that
+  the CLI sends with fault-enable requests. Accepted values are 1–3600 seconds.
+  Scenario runs default to 300 seconds; load tests default to the configured
+  duration plus a 60-second grace period, capped at 3600 seconds.
+
+Fault-enable requests accept `ttl_seconds` (1–3600, default 300) and an optional
+`source` (`cli` or `manual`, default `manual`) as query parameters. Enabling a
+fault starts an in-memory expiry timer. An explicit `DELETE` cancels that timer;
+if the CLI exits without cleanup, the timer disables the fault automatically.
+Enable, disable, and TTL-expiry events use the `gateway::fault_audit` target with
+`fault`, `action`, `source`, `ttl_seconds`, and `expires_at_unix_secs` fields.
+They flow through the normal OTLP log bridge and do not include bearer tokens.
 
 OTLP records stored in Loki carry `body`, `severity`, `traceid`, `spanid`,
 `attributes`, and `instrumentation_scope` in the log line. The `renzu` CLI uses
@@ -350,6 +384,10 @@ tracing::info!(auth = %Redacted(&token), "authenticating");
 Values wrapped in `Redacted` render as `[REDACTED]`; values logged without it are
 emitted as-is. Documented sensitive keys: `Authorization`, `Cookie`,
 `password`, `token`, `secret`, `api_key`.
+
+The gateway `Config` implements `Debug` manually so its `database_url` renders
+as `[REDACTED]` in the startup log, which is emitted after telemetry is
+installed and is therefore also exported as an OTLP log record.
 
 ### Known limitations
 
@@ -371,7 +409,9 @@ emitted as-is. Documented sensitive keys: `Authorization`, `Cookie`,
   never silently dropped. Inspect them with
   `docker compose -f compose.yaml -f compose.local.yaml logs otel-collector`.
 - Gateway/Orders-side export failures are logged by the application and are
-  never fatal to the application.
+  never fatal to the application. The injected `otel-collector-down` fault
+  refuses exports at the gateway and surfaces both in exporter warnings and as
+  `collector_down: true` on `/ready`.
 - If any service reports `unhealthy` in `docker compose -f compose.yaml -f
   compose.local.yaml ps`, telemetry export is degraded or unavailable; check
   `docker compose -f compose.yaml -f compose.local.yaml logs <service>`.
@@ -390,3 +430,6 @@ emitted as-is. Documented sensitive keys: `Authorization`, `Cookie`,
   under load, raise the corresponding limits in `compose.yaml` and re-test.
 - Health-check probes assume the service images ship the required probe tools
   (wget, curl, pg_isready). The pinned images used here include them.
+- Fault TTL state and expiry timers are in-memory. A gateway restart clears
+  active faults, and audit events use the existing log pipeline rather than a
+  separate immutable audit store.

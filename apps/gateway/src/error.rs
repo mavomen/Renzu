@@ -9,6 +9,8 @@ pub enum AppError {
     InvalidRequest(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -19,6 +21,7 @@ impl AppError {
         match self {
             AppError::InvalidRequest(_) => axum::http::StatusCode::BAD_REQUEST,
             AppError::NotFound(_) => axum::http::StatusCode::NOT_FOUND,
+            AppError::Unauthorized(_) => axum::http::StatusCode::UNAUTHORIZED,
             AppError::Internal(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -27,10 +30,18 @@ impl AppError {
 impl axum::response::IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = self.status_code();
+        let unauthorized = matches!(self, AppError::Unauthorized(_));
         let body = serde_json::json!({
             "error": self.to_string(),
             "status": status.as_u16(),
         });
-        (status, axum::Json(body)).into_response()
+        let mut response = (status, axum::Json(body)).into_response();
+        if unauthorized {
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+        }
+        response
     }
 }

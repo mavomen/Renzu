@@ -1,4 +1,4 @@
-FROM rust:1.82-slim AS builder
+FROM rust:1.97.0-slim AS builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
@@ -11,7 +11,9 @@ RUN mkdir -p apps/orders/src apps/gateway/src && \
 COPY . .
 RUN cargo build --release --bin orders
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN groupadd -r renzu && useradd -r -g renzu -d /app -s /sbin/nologin renzu
 COPY --from=builder /app/target/release/orders /usr/local/bin/orders
+USER renzu
 EXPOSE 8081
 CMD ["orders"]

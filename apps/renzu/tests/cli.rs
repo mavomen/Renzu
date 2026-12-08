@@ -48,6 +48,21 @@ fn scenario_subcommands_exit_codes_match_behavior() {
 }
 
 #[test]
+fn scenario_run_without_fault_token_fails_actionably() {
+    let mut command = renzu();
+    command
+        .env_remove("RENZU_FAULT_API_TOKEN")
+        .args(["scenario", "run", "db-latency"]);
+    let output = command.output().expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RENZU_FAULT_API_TOKEN"),
+        "stderr missing token guidance: {stderr}"
+    );
+}
+
+#[test]
 fn scenario_list_prints_names_to_stdout_with_empty_stderr() {
     let bin = std::env::var("CARGO_BIN_EXE_renzu")
         .expect("CARGO_BIN_EXE_renzu is set by cargo for integration tests");
@@ -257,8 +272,130 @@ fn compare_flags_incompatible_runs() {
     let _ = fs::remove_dir(&reports_dir);
 }
 
+#[test]
+fn config_validate_exits_zero_with_defaults() {
+    let output = renzu()
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("config OK"),
+        "stdout missing 'config OK': {stdout}"
+    );
+    // The fault token set by `renzu()` must never appear in cleartext.
+    assert!(
+        !stdout.contains(LOCAL_FAULT_API_TOKEN),
+        "fault token leaked in validate output: {stdout}"
+    );
+}
+
+#[test]
+fn config_validate_redacts_secrets() {
+    let output = renzu()
+        .env("RENZU_GRAFANA_USER", "admin")
+        .env("RENZU_GRAFANA_PASSWORD", "super-secret-password")
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("fault_api_token: [REDACTED]"),
+        "stdout missing token redaction: {stdout}"
+    );
+    assert!(
+        stdout.contains("grafana_password: [REDACTED]"),
+        "stdout missing password redaction: {stdout}"
+    );
+    assert!(
+        !stdout.contains("super-secret-password"),
+        "password leaked in validate output: {stdout}"
+    );
+    assert!(
+        !stdout.contains(LOCAL_FAULT_API_TOKEN),
+        "fault token leaked in validate output: {stdout}"
+    );
+}
+
+#[test]
+fn config_validate_malformed_config_file_exits_two() {
+    let config_dir = temp_config_dir();
+    let config_path = config_dir.join("renzu.json");
+    fs::write(&config_path, "{not valid json").expect("write malformed config fixture");
+    let output = renzu()
+        .env("RENZU_CONFIG_FILE", &config_path)
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("malformed"),
+        "stderr missing malformed hint: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn config_validate_invalid_ttl_exits_two() {
+    let config_dir = temp_config_dir();
+    let config_path = config_dir.join("renzu.json");
+    fs::write(&config_path, r#"{"fault_ttl_seconds": 0}"#).expect("write config fixture");
+    let output = renzu()
+        .env("RENZU_CONFIG_FILE", &config_path)
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fault_ttl_seconds"),
+        "stderr missing ttl hint: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn config_validate_valid_config_file_exits_zero() {
+    let config_dir = temp_config_dir();
+    let config_path = config_dir.join("renzu.json");
+    fs::write(
+        &config_path,
+        r#"{"tempo_url":"http://tempo:9464","log_level":"debug"}"#,
+    )
+    .expect("write config fixture");
+    let output = renzu()
+        .env("RENZU_CONFIG_FILE", &config_path)
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("failed to execute renzu binary");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("http://tempo:9464"), "stdout: {stdout}");
+    assert!(stdout.contains("debug"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+fn temp_config_dir() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("renzu-config-cli-test-{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp config dir");
+    dir
+}
+
 const LOCAL_GRAFANA_USER: &str = "admin";
 const LOCAL_GRAFANA_PASSWORD: &str = "admin";
+const LOCAL_FAULT_API_TOKEN: &str = "local-fault-token";
 
 fn compose_command() -> std::process::Command {
     let mut command = std::process::Command::new("docker");
@@ -369,7 +506,8 @@ fn renzu() -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
     cmd.current_dir(workspace_root())
         .env("GF_SECURITY_ADMIN_USER", LOCAL_GRAFANA_USER)
-        .env("GF_SECURITY_ADMIN_PASSWORD", LOCAL_GRAFANA_PASSWORD);
+        .env("GF_SECURITY_ADMIN_PASSWORD", LOCAL_GRAFANA_PASSWORD)
+        .env("RENZU_FAULT_API_TOKEN", LOCAL_FAULT_API_TOKEN);
     cmd
 }
 

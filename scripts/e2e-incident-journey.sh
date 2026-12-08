@@ -14,7 +14,9 @@ set -euo pipefail
 #   - the faulted run has a materially higher p95 latency;
 #   - `renzu compare` shows a positive p95 delta;
 #   - the injected fault is cleaned up after both runs;
-#   - a trace generated during the faulted workload is queryable in Tempo.
+#   - a trace generated during the faulted workload is queryable in Tempo with
+#     both gateway and orders spans, orders parented to the gateway span
+#     (two-service topology).
 #
 # A fresh temporary reports directory is used so the proof is isolated from
 # earlier runs. Compose is left running.
@@ -22,6 +24,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GATEWAY_URL="${RENZU_GATEWAY_URL:-http://127.0.0.1:8080}"
 TEMPO_URL="${RENZU_TEMPO_URL:-http://127.0.0.1:3200}"
+# Local-only token shared with the gateway fault API in compose.yaml.
+export RENZU_FAULT_API_TOKEN="${RENZU_FAULT_API_TOKEN:-local-fault-token}"
 REPORTS_DIR="$(mktemp -d)"
 DURATION=5
 RATE=10
@@ -190,18 +194,125 @@ if ms >= 150:
 print(f"PASS: /ready latency restored after cleanup ({ms:.1f} ms)")
 PY
 
-echo "==> verifying a faulted-workload trace is queryable in Tempo"
-# Report deep links use client-generated traceparent IDs and are best-effort
-# because the services do not install a global W3C propagator. Search Tempo by
-# the faulted run's time window instead, then fetch the trace by its real ID.
-trace_id=""
+echo "==> verifying a faulted-workload trace is queryable in Tempo with two-service topology"
+# Probe /order to generate a trace that traverses both gateway and orders,
+# then assert that trace has both spans with orders parented to the gateway
+# span (PRD FR-02 connected trace).
+ORDER_PROBE_ID="e2e-incident-$(date +%s)-${RANDOM}"
+curl -fsS --max-time 10 "${GATEWAY_URL}/order/${ORDER_PROBE_ID}" >/dev/null \
+    || fail "order probe request failed for ${ORDER_PROBE_ID}"
+probe_end=$(date +%s)
+
+# check_trace_topology returns:
+#   0 = trace has gateway+orders spans with correct parent-child
+#   1 = trace not retrievable yet (retry)
+#   2 = trace found but no matching route span
+#   3 = trace found but missing one service
+#   4 = trace found but parent-child mismatch
+check_trace_topology() {
+    local tid="$1"
+    local trace_json
+    trace_json=$(curl -sS --max-time 10 "${TEMPO_URL}/api/traces/${tid}" 2>/dev/null) || return 1
+    printf '%s' "$trace_json" | python3 -c "
+import base64
+import json
+import sys
+
+try:
+    data = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+
+trace_id = sys.argv[2]
+probe_route = f\"/order/{sys.argv[3]}\"
+
+
+def attribute_value(attribute):
+    value = attribute.get(\"value\", {})
+    for key in (\"stringValue\", \"intValue\", \"doubleValue\", \"boolValue\"):
+        if key in value:
+            return str(value[key])
+    return \"\"
+
+
+def normalize_trace_id(value):
+    raw = str(value).strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) == 16:
+            return decoded.hex()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def normalize_span_id(value):
+    raw = str(value).strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) == 8:
+            return decoded.hex()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def service_name_for_scope(batch, scope_span):
+    for attribute in batch.get(\"resource\", {}).get(\"attributes\", []):
+        if attribute.get(\"key\") == \"service.name\":
+            value = attribute_value(attribute)
+            if value:
+                return value
+    return scope_span.get(\"scope\", {}).get(\"name\", \"\")
+
+gateway_span = None
+orders_span = None
+route_match = False
+for batch in data.get(\"batches\", []):
+    for scope_span in batch.get(\"scopeSpans\", []):
+        service = service_name_for_scope(batch, scope_span)
+        for span in scope_span.get(\"spans\", []):
+            if normalize_trace_id(span.get(\"traceId\", \"\")) != trace_id:
+                continue
+            if span.get(\"name\") != \"http.request\":
+                continue
+            attributes = {
+                attribute.get(\"key\", \"\"): attribute_value(attribute)
+                for attribute in span.get(\"attributes\", [])
+            }
+            if attributes.get(\"route\") != probe_route:
+                continue
+            route_match = True
+            if service == \"gateway\" and gateway_span is None:
+                gateway_span = span
+            if service == \"orders\" and orders_span is None:
+                orders_span = span
+
+if not route_match:
+    sys.exit(2)
+
+if gateway_span is None or orders_span is None:
+    sys.exit(3)
+
+gateway_id = normalize_span_id(gateway_span.get(\"spanId\", \"\"))
+orders_parent = normalize_span_id(orders_span.get(\"parentSpanId\", \"\"))
+if not gateway_id or orders_parent != gateway_id:
+    sys.exit(4)
+
+print(f\"PASS: trace {trace_id} has gateway and orders spans with orders parented to gateway span {gateway_id}\")
+sys.exit(0)
+" "$trace_json" "$tid" "$ORDER_PROBE_ID" || return $?
+}
+
+topology_ok=false
 deadline=$(( $(date +%s) + 60 ))
-while [[ $(date +%s) -lt $deadline && -z "$trace_id" ]]; do
+while [[ $(date +%s) -lt $deadline && "$topology_ok" != "true" ]]; do
     search_json=$(curl -sS --max-time 10 -G "${TEMPO_URL}/api/search" \
         --data-urlencode "start=${faulted_start}" \
-        --data-urlencode "end=$(( faulted_end + 10 ))" \
+        --data-urlencode "end=$(( probe_end + 10 ))" \
         --data-urlencode 'limit=50' 2>/dev/null) || search_json=""
-    trace_id=$(python3 - "$search_json" "$(( faulted_start * 1000000000 ))" <<'PY'
+
+    candidate_ids=$(python3 - "$search_json" "$(( faulted_start * 1000000000 ))" <<'PY'
 import json
 import sys
 
@@ -209,7 +320,7 @@ try:
     data = json.loads(sys.argv[1])
     started_after = int(sys.argv[2])
 except (json.JSONDecodeError, TypeError, ValueError):
-    raise SystemExit(0)
+    sys.exit(0)
 for trace in data.get("traces") or []:
     if trace.get("rootTraceName") != "http.request":
         continue
@@ -219,47 +330,35 @@ for trace in data.get("traces") or []:
         continue
     if start_nanos >= started_after and trace.get("traceID"):
         print(trace["traceID"])
-        break
 PY
 )
-    if [[ -z "$trace_id" ]]; then
-        echo "   faulted-workload trace not in Tempo yet, retrying in 3s..."
+
+    if [[ -z "$candidate_ids" ]]; then
+        echo "   no faulted-workload traces in Tempo yet, retrying in 3s..."
+        sleep 3
+        continue
+    fi
+
+    for tid in $candidate_ids; do
+        echo "==> checking trace ${tid} for two-service topology"
+        if check_trace_topology "$tid"; then
+            topology_ok=true
+            break
+        fi
+        exit_code=$?
+        if [[ $exit_code -eq 1 ]]; then
+            continue  # retry this trace
+        fi
+    done
+
+    if [[ "$topology_ok" != "true" ]]; then
+        echo "   no two-service topology found yet, retrying in 3s..."
         sleep 3
     fi
 done
-[[ -n "$trace_id" ]] || fail "no faulted-workload trace found in Tempo within 60s"
 
-trace_json=$(curl -sS --max-time 10 "${TEMPO_URL}/api/traces/${trace_id}") || \
-    fail "Tempo did not return trace ${trace_id}"
-python3 - "$trace_json" "$trace_id" <<'PY'
-import json
-import sys
-
-try:
-    data = json.loads(sys.argv[1])
-except json.JSONDecodeError as exc:
-    print(f"FAIL: Tempo response is not valid JSON: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-for batch in data.get("batches") or []:
-    for scope_span in batch.get("scopeSpans") or []:
-        for span in scope_span.get("spans") or []:
-            start = span.get("startTimeUnixNano") or 0
-            end = span.get("endTimeUnixNano") or 0
-            if isinstance(start, str):
-                try:
-                    start = int(start)
-                except ValueError:
-                    start = 0
-            if isinstance(end, str):
-                try:
-                    end = int(end)
-                except ValueError:
-                    end = 0
-            if span.get("name") and span.get("kind") and end > start:
-                print(f"PASS: trace {sys.argv[2]} queryable in Tempo with a timed span")
-                raise SystemExit(0)
-print(f"FAIL: trace {sys.argv[2]} has no span with name, kind, and duration > 0", file=sys.stderr)
-raise SystemExit(1)
-PY
+if [[ "$topology_ok" != "true" ]]; then
+    fail "no faulted-workload trace in Tempo has gateway+orders spans with parent-child topology"
+fi
 
 echo "==> incident investigation E2E verification complete"

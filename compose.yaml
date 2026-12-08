@@ -11,6 +11,15 @@
 #   docker compose -f compose.yaml -f compose.local.yaml up -d
 # Validate that path without Docker:
 #   docker compose -f compose.yaml -f compose.local.yaml config
+#
+# Secrets: no default credentials are baked into this file outside the local
+# profile. Credentials are supplied through the environment (see .env.example)
+# or, where applicable, through the `*_FILE` convention (e.g.
+# `GF_SECURITY_ADMIN_PASSWORD_FILE=/run/secrets/...`) for Docker secrets or
+# Kubernetes mounted secret files. Operators reading these variables should
+# prefer the file variant when the corresponding `*_FILE` variable is set.
+# The variables involved: GF_SECURITY_ADMIN_USER/PASSWORD,
+# RENZU_GRAFANA_USER/PASSWORD, RENZU_FAULT_API_TOKEN, RENZU_DB_USER/PASSWORD.
 
 services:
   tempo:
@@ -53,6 +62,8 @@ services:
       - "127.0.0.1:4318:4318"   # OTLP HTTP receiver
       - "127.0.0.1:9464:9464"   # Prometheus-format metrics endpoint (scraped by Prometheus)
       - "127.0.0.1:13133:13133" # Health check endpoint
+    volumes:
+      - otelcol_data:/var/lib/otelcol/data
     deploy:
       resources:
         limits:
@@ -215,6 +226,7 @@ services:
       - RENZU_ORDERS_URL=http://orders:8081
       - RENZU_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
       - RENZU_OTLP_METRICS_ENDPOINT=http://otel-collector:4318/v1/metrics
+      - RENZU_FAULT_API_TOKEN=${RENZU_FAULT_API_TOKEN:-local-fault-token}
     deploy:
       resources:
         limits:
@@ -232,7 +244,74 @@ services:
       retries: 3
       start_period: 15s
 
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: renzu-alertmanager
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"   # Alertmanager API
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: "128m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.50.0
+    container_name: renzu-cadvisor
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8082:8080"   # cadvisor metrics
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    command:
+      - "-docker_only"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: "256m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: renzu-node-exporter
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9100:9100"   # node-exporter metrics
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: "128m"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9100/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
 volumes:
   postgres_data:
   loki_data:
   tempo_data:
+  otelcol_data:

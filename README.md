@@ -1,5 +1,7 @@
 # Renzu Observability
 
+[![CI](https://github.com/mavomen/renzu/actions/workflows/ci.yml/badge.svg)](https://github.com/mavomen/renzu/actions/workflows/ci.yml)
+
 Renzu is a local-first observability laboratory for reproducing and investigating
 failures in a small distributed system. Two Rust/Axum services emit OpenTelemetry
 traces, metrics, and logs through a Collector into Tempo, Prometheus, and Loki.
@@ -7,6 +9,14 @@ A `renzu` CLI drives scenarios, load tests, reports, and the local environment.
 
 This is an MVP at `v0.0.0`. It is a development lab, not a production monitoring
 platform. There are no releases or published images.
+
+## Governance
+
+- [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — what Renzu does not do
+- [docs/competitive-positioning.md](docs/competitive-positioning.md) — what Renzu does and does not compete on
+- [SECURITY.md](SECURITY.md) — security reporting channel and fault API threat model
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contributor workflow and architectural decision process
+- [docs/THIRD-PARTY-LICENSES.md](docs/THIRD-PARTY-LICENSES.md) — third-party image licenses
 
 ## What you can do with it
 
@@ -150,10 +160,11 @@ cargo run -p renzu -- compare <baseline-run-id> <comparison-run-id>
 
 A load test writes `./reports/<run-id>.json` (override with
 `RENZU_REPORTS_DIR`). Reports include Tempo API and Grafana Explore links for
-error and slowest requests. The links use client-generated `traceparent` IDs and
-are best-effort: no global W3C propagator is installed in the services, so a
-link may not resolve to a service span. Set `RENZU_TEMPO_URL` and
-`RENZU_GRAFANA_URL` if those services are not on their default loopback ports.
+error and slowest requests. The links use client-generated `traceparent` IDs;
+the services extract and inject W3C Trace Context, so gateway and orders spans
+share that trace ID. Links remain best-effort because they depend on export
+timing. Set `RENZU_TEMPO_URL` and `RENZU_GRAFANA_URL` if those services are not
+on their default loopback ports.
 
 `up`, `status`, and `down` use `compose.yaml` with the `compose.local.yaml`
 overlay from the current directory unless `RENZU_COMPOSE_FILE` or
@@ -168,6 +179,8 @@ local overlay.
 | `RENZU_OTLP_METRICS_ENDPOINT` | gateway | `http://127.0.0.1:4318/v1/metrics` | Collector OTLP/HTTP metrics receiver |
 | `RENZU_LOG_LEVEL` | gateway, orders | `info` | `tracing` filter |
 | `RENZU_ENVIRONMENT` | gateway, orders | `local` | Resource attribute |
+| `RENZU_FAULT_API_TOKEN` | gateway, `renzu`, E2E scripts | unset (gateway) / `local-fault-token` (Compose) | Enables `/faults/*` and is required as a bearer token |
+| `RENZU_FAULT_TTL_SECONDS` | `renzu` | `300` (scenarios), duration + `60`s (load tests) | Overrides CLI fault expiry, bounded to 1–3600 seconds |
 | `GF_SECURITY_ADMIN_USER` | Grafana | required | Set from `.env`; the example uses local-only `admin` |
 | `GF_SECURITY_ADMIN_PASSWORD` | Grafana | required | Set from `.env`; the example uses local-only `admin` |
 | `RENZU_DB_USER` / `RENZU_DB_PASSWORD` / `RENZU_DB_NAME` | Postgres | `renzu` / `renzu` / `renzu` | Local-only defaults |
@@ -181,14 +194,16 @@ exporters and must target `4318`.
 ## Known limitations
 
 - Local lab only: loopback ports, opt-in local credentials, and no production
-  storage or access control. The fault endpoints on the gateway are
-  unauthenticated.
+  storage or access control. The fault endpoints on the gateway are disabled
+  unless `RENZU_FAULT_API_TOKEN` is set, and enabled endpoints require that token
+  as a bearer credential. Faults expire automatically after a bounded TTL, and
+  enable, disable, and expiry events are emitted as structured audit logs. TTL
+  state is in-memory, so a gateway restart also clears active faults.
 - Loki labels application OTLP log streams `service_name=unknown_service`;
   `traceid` and `spanid` are in the log line, not indexed labels. Grafana has a
   log-to-trace derived field, but trace-to-log UI linking is not configured.
-- Trace propagation to the downstream orders service is forwarded as a header,
-  but no global W3C propagator is installed, so the two services can appear as
-  separate traces.
+- Requests that arrive without a valid `traceparent` start a new root trace in
+  the gateway; only requests carrying trace context are joined across services.
 - Workspace tests assume no application is already bound to the gateway and
   orders loopback ports. Stop `gateway` and `orders` before running
   `cargo test --workspace` against a live Compose stack.
@@ -200,5 +215,7 @@ exporters and must target `4318`.
 - `docs/PRD.md` — product requirements.
 - `docs/FEATURES.md` — feature backlog, status, and verification notes.
 - `docs/ARCHITECTURE.md` and `docs/decisions/` — architecture and ADRs.
+- `docs/LIMITATIONS.md` — what Renzu does not do.
 - `docs/runbooks/local-infrastructure.md` — ports, health checks, and smoke tests.
+- `docs/experiments/connection-pool-exhaustion.md` — published incident walkthrough.
 - `TODO.md` — maintainer-owned next actions (local file, not committed).

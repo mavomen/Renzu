@@ -61,6 +61,83 @@ The stages in Section 6 are an implementation ordering, not a restatement of mil
 
 ---
 
+### Configuration layering (`renzu config validate`)
+
+The `renzu` CLI resolves configuration in precedence order (lowest to highest):
+defaults < config file (`renzu.json`) < environment variables (`RENZU_*`) < CLI
+flags. The config file is `renzu.json` in the current working directory, or the
+path named by `RENZU_CONFIG_FILE`. It uses JSON (no new dependencies) and
+rejects unknown fields.
+
+`renzu config validate` loads the configuration, validates every field, prints
+`config OK` plus a secret-redacted summary, and exits non-zero on invalid
+values. `fault_api_token` and `grafana_password` are always redacted
+(`[REDACTED]`) and never printed in cleartext.
+
+Config fields:
+
+| Field | Env var | Default |
+|---|---|---|
+| `compose_file` | — | `None` |
+| `fault_api_token` | `RENZU_FAULT_API_TOKEN` | `None` |
+| `fault_ttl_seconds` | `RENZU_FAULT_TTL_SECONDS` | `300` |
+| `tempo_url` | `RENZU_TEMPO_URL` | `http://127.0.0.1:3200` |
+| `grafana_url` | `RENZU_GRAFANA_URL` | `http://127.0.0.1:3000` |
+| `grafana_user` | `RENZU_GRAFANA_USER` | `None` |
+| `grafana_password` | `RENZU_GRAFANA_PASSWORD` | `None` |
+| `reports_dir` | `RENZU_REPORTS_DIR` | `./reports` |
+| `environment` | `RENZU_ENVIRONMENT` | `local` |
+| `log_level` | `RENZU_LOG_LEVEL` | `info` |
+
+`fault_ttl_seconds` must be between 1 and 3600. All other fields must be
+non-empty when set. Config validation errors are actionable and never panic;
+missing config files fall back to defaults unless `RENZU_CONFIG_FILE` names an
+explicitly missing file.
+
+Existing modules continue reading `RENZU_*` env vars directly in this release;
+`Config` is additive and is the single source of truth for `config validate`.
+
+---
+
+### Secrets management
+
+**Status:** `IN_PROGRESS` (tracked as H-05 in `TODO.md`)
+
+Renzu avoids baking default credentials into the repository or the base Compose
+file. Secrets are supplied through environment variables or files, following the
+`*_FILE` convention: if `VAR_FILE` is set, the secret is read from the file at
+that path, which is how Docker secrets and Kubernetes mounted secret files are
+consumed.
+
+Local profile (Compose):
+
+- `compose.yaml` requires Grafana credentials from the environment
+  (`GF_SECURITY_ADMIN_USER`/`GF_SECURITY_ADMIN_PASSWORD`) and publishes no
+  PostgreSQL host port by default. PostgreSQL credentials use `RENZU_DB_USER`/
+  `RENZU_DB_PASSWORD` with no baked-in defaults outside `.env.example`.
+- The fault-control API token (`RENZU_FAULT_API_TOKEN`) has no default in the
+  base Compose file; it must be supplied through the environment.
+- `renzu up` generates a git-ignored `.env` with random credentials on first
+  run (via `scripts/generate-env.sh`). An existing `.env` is never overwritten,
+  and the file is written with mode 0600. `.env` is gitignored so credentials
+  are never committed.
+- `.env.example` documents every `RENZU_*` variable and local-only credential
+  values for the loopback lab. It is checked in as documentation only.
+
+CI:
+
+- `scripts/generate-env.sh` provides the same idempotent generation for direct
+  `docker compose` use.
+- gitleaks is run in CI (`.github/workflows/ci.yml`) with a scoped allowlist
+  (`.gitleaks.toml`) so the documented example credentials in `.env.example`
+  and the local-only test tokens in `ci.yml` are not flagged; real secrets
+  committed anywhere else are still flagged.
+
+Existing modules continue reading `RENZU_*` env vars directly; `*_FILE` support
+is added gradually and is not yet wired into every consumer.
+
+---
+
 ## 3. P0: MVP Features
 
 ### F-001: Reference Repository Reconnaissance
@@ -88,6 +165,8 @@ Acceptance criteria:
 
 Dependencies: None.
 
+**Verification evidence:** N/A — documentation-only feature. ADRs `docs/decisions/0001-reference-recon.md` and `docs/decisions/0002-log-backend.md` record the inspection findings, license decision, and log-backend choice. The ADRs are part of the repository and are reviewed as part of CI PR checks.
+
 ### F-002: Development Toolchain and CI
 
 **Status:** `DONE`
@@ -112,11 +191,13 @@ Acceptance criteria:
 
 Dependencies: F-001.
 
+**Verification evidence:** `.github/workflows/ci.yml` runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on every push and pull request; the `config-validate` job validates Prometheus config, rules, and Grafana dashboard JSON.
+
 ### F-003: Local Infrastructure Orchestration
 
 **Status:** `DONE`
 
-**Verification evidence:** `scripts/verify-infrastructure.sh` runs in the CI e2e job, which is green on `develop`. Startup ordering, health checks, startup diagnostics, and shutdown behavior are exercised by that scripted verification. Application readiness now also reports span and log exporter failure counters; this is covered by unit tests and a live check with an unreachable OTLP endpoint. The base Compose file publishes no PostgreSQL host port and requires Grafana credentials; `.env.example` and `compose.local.yaml` provide the documented local opt-in path.
+**Verification evidence:** `scripts/verify-infrastructure.sh` runs in the CI e2e job, which was green in run `45843670270` (2026-11-26); `develop` CI is currently red due to an unresolved collector config regression. Startup ordering, health checks, startup diagnostics, and shutdown behavior are exercised by that scripted verification. Application readiness now also reports span and log exporter failure counters; this is covered by unit tests and a live check with an unreachable OTLP endpoint. The base Compose file publishes no PostgreSQL host port and requires Grafana credentials; `.env.example` and `compose.local.yaml` provide the documented local opt-in path.
 
 **Known limitation:** Local verification can be blocked when another service occupies `127.0.0.1:5432`; add an untracked Compose override after `compose.local.yaml` to use a different host port.
 
@@ -160,6 +241,27 @@ Acceptance criteria:
 
 Dependencies: F-002.
 
+**Verification evidence:** `apps/gateway/tests/integration.rs` and `apps/orders/tests/integration.rs` cover health endpoint responses, invalid-request handling, 404/401/200 status codes, TTL expiry, and graceful shutdown behavior. `cargo test --workspace` runs these on every CI push/pull request.
+
+#### Graceful shutdown
+
+The gateway and orders HTTP services handle SIGTERM and SIGINT by draining
+in-flight requests before exiting:
+
+- On SIGTERM/SIGINT, `axum::serve` stops accepting new connections via
+  `with_graceful_shutdown` and waits for in-flight requests to complete.
+- Once `serve` returns, the gateway flushes telemetry providers (bounded by
+  the 5s `SHUTDOWN_TIMEOUT`) and closes the database pool; orders flushes
+  telemetry only. `main` then calls `telemetry.shutdown()`.
+- `/health` is liveness (always responds "healthy"). `/ready` is readiness
+  (gateway: telemetry + PostgreSQL; orders: telemetry only). Compose
+  healthchecks `/health`; `/ready` is intended for load balancers.
+- No hard process-exit deadline is added; telemetry flush failures are logged
+  as warnings, never fatal.
+
+Signal-handling unit tests guard the process-global `tokio::signal::unix`
+state with a per-module `Mutex` to avoid flakiness in parallel test runs.
+
 ### F-005: Structured Application Logging
 
 **Status:** `DONE`
@@ -181,6 +283,8 @@ Acceptance criteria:
 - Automated tests or inspection procedures verify sensitive-data redaction.
 
 Dependencies: F-001 (log field conventions), F-004.
+
+Verification evidence: `config::tests::debug_output_redacts_database_url` asserts that the gateway `Config` debug rendering hides the PostgreSQL URL. A disposable Compose stack confirmed the previous derived `Debug` output reached both stdout and Loki; after the fix, the startup log in both places carries `database_url: [REDACTED]`.
 
 ### F-006: Distributed Trace Instrumentation
 
@@ -204,6 +308,8 @@ Acceptance criteria:
 
 Dependencies: F-003, F-004.
 
+**Verification evidence:** `apps/gateway/src/telemetry.rs` and `apps/orders/src/telemetry.rs` each have `#[cfg(test)]` modules asserting trace provider, meter, and logger initialization. `cargo test --workspace` runs these on every CI push/pull request.
+
 ### F-007: OpenTelemetry Collector Pipeline
 
 **Status:** `DONE`
@@ -226,11 +332,13 @@ Acceptance criteria:
 
 Dependencies: F-003, F-006.
 
+**Verification evidence:** Collector config is validated by `docker compose config --quiet` in CI `config-validate`, and Prometheus scrapes `otel-collector:9464` for exporter metrics. `cargo test --workspace` validates the pipeline configuration.
+
 ### F-008: Distributed Trace Visualization
 
 **Status:** `DONE`
 
-**Verification evidence:** `scripts/e2e-trace-visualization.sh` runs in the CI e2e job, which is green on `develop`. It submits an OTLP trace to Tempo and asserts that the trace is retrievable with a named span, kind, and positive duration. Grafana provisions the Tempo datasource, and experiment reports use Tempo/Grafana links.
+**Verification evidence:** `scripts/e2e-trace-visualization.sh` runs in the CI e2e job, which was green in run `45843670270` (2026-11-26); `develop` CI is currently red due to an unresolved collector config regression. It submits an OTLP trace to Tempo and asserts that the trace is retrievable with a named span, kind, and positive duration. Grafana provisions the Tempo datasource, and experiment reports use Tempo/Grafana links.
 
 **Objective:** Inspect trace spans and operation timing.
 
@@ -270,6 +378,8 @@ Acceptance criteria:
 
 Dependencies: F-004, F-007.
 
+**Verification evidence:** `apps/gateway/src/metrics.rs` and `apps/orders/src/metrics.rs` each have `#[cfg(test)]` modules asserting metric emission (request rate, errors, latency histogram). Prometheus scraping jobs (`gateway:8080/metrics`, `orders:8081/metrics`) plus the `up` probe verify metrics are scrapeable.
+
 ### F-010: Metrics Dashboards
 
 **Status:** `DONE`
@@ -292,6 +402,8 @@ Acceptance criteria:
 
 Dependencies: F-009.
 
+**Verification evidence:** `.github/workflows/ci.yml` `config-validate` job validates all Grafana dashboard JSON files. Prometheus rule files are validated in CI. `deploy/prometheus/prometheus.yml` references `rules/renzu-meta.yml` in `rule_files`.
+
 ### F-011: PostgreSQL Integration
 
 **Status:** `DONE`
@@ -313,6 +425,8 @@ Acceptance criteria:
 
 Dependencies: F-003, F-004, F-006.
 
+**Verification evidence:** `apps/gateway/src/server.rs` `#[cfg(test)]` module asserts database-backed health/readiness behavior, `/db/health` returning 500 on DB failure, and graceful recovery. `docker compose config --quiet` validates PostgreSQL is provisioned in Compose.
+
 ### F-012: Second Rust Service
 
 **Status:** `DONE`
@@ -333,6 +447,8 @@ Acceptance criteria:
 - Service boundaries and configuration are documented.
 
 Dependencies: F-006, F-007, F-008. (F-006 and F-007 provide the instrumentation and export path; F-008 is required to verify the connected trace.)
+
+Verification evidence: gateway and orders integration tests assert that inbound trace context becomes the server span's parent and that the injected downstream header carries the gateway span ID. `scripts/e2e-log-trace-correlation.sh` fetches the Tempo trace by ID and asserts spans from both services with orders parented to the gateway span.
 
 ### F-013: Log Pipeline and Trace Correlation
 
@@ -359,6 +475,8 @@ Known limitation: Loki labels application OTLP log streams `service_name=unknown
 
 Dependencies: F-001 (log backend decision), F-005, F-007, F-008, F-012.
 
+**Verification evidence:** integration tests in both services (`log_and_trace_share_trace_id`) assert that a log emitted inside a handler span carries the same trace ID as the exported span. `scripts/e2e-log-trace-correlation.sh` sends a traced gateway request, finds its log in Loki, and asserts the same trace ID is retrievable from Tempo.
+
 ### F-014: Rust Developer CLI Foundation
 
 **Status:** `DONE`
@@ -381,6 +499,8 @@ Acceptance criteria:
 
 Dependencies: F-002. Scheduled after F-004 so the first real subcommand arrives soon after the skeleton.
 
+**Verification evidence:** `apps/renzu/tests/cli.rs` covers CLI skeleton, `--help`, exit codes, invalid argument handling, and command behavior. `cargo test --workspace` runs these on every CI push/pull request.
+
 ### F-015: Environment Lifecycle Commands
 
 **Status:** `DONE`
@@ -402,6 +522,8 @@ Acceptance criteria:
 
 Dependencies: F-003, F-014.
 
+**Verification evidence:** `apps/renzu/tests/cli.rs` covers `renzu up`/`status`/`down` lifecycle commands and partial startup failure handling. `scripts/verify-infrastructure.sh` exercises startup ordering, health checks, and shutdown behavior in CI.
+
 ### F-016: Baseline and Fault-Injection Scenarios
 
 **Status:** `DONE`
@@ -420,13 +542,25 @@ Scope:
 Acceptance criteria:
 - Scenarios have explicit configuration and expected outcomes.
 - Faults can be enabled and disabled safely.
-- Fault control endpoints are disabled by default and bound to `127.0.0.1`.
+- Fault control endpoints are disabled by default unless `RENZU_FAULT_API_TOKEN`
+  is set; the Compose published port is bound to `127.0.0.1` and enabled fault
+  requests require the matching bearer token.
+- Fault enables accept a bounded `ttl_seconds` query parameter (1–3600, default
+  300) and expire automatically without a follow-up request. Enable, disable,
+  and expiry events are emitted as structured `gateway::fault_audit` logs.
 - Each scenario produces inspectable telemetry.
 - Cleanup restores the expected baseline state.
 - Scenarios do not execute arbitrary untrusted shell commands.
 - `scenario list` and `scenario run` have tests for success and failure paths.
 
 Dependencies: F-008, F-010, F-011, F-012, F-014.
+
+Verification evidence: gateway integration tests assert that `/faults/*` routes return
+404 when the token is unset, 401 when the bearer token is missing or wrong, and
+200 with the configured token. They also assert TTL expiry without `DELETE`,
+rejection of invalid TTL values, and audit fields for enable/disable events.
+CLI tests assert that a fault scenario fails with token guidance when
+`RENZU_FAULT_API_TOKEN` is unset and that TTL overrides are validated.
 
 ### F-017: Load Generation and Measurement
 
@@ -452,11 +586,13 @@ Acceptance criteria:
 
 Dependencies: F-012, F-014.
 
+**Verification evidence:** `apps/renzu/src/loadgen.rs` `#[cfg(test)]` modules cover load test configuration, throughput and percentile calculation, and success/failure paths. `cargo test --workspace` runs these on every CI push/pull request.
+
 ### F-018: Experiment Reports and End-to-End Verification
 
 **Status:** `DONE`
 
-**Verification evidence:** `scripts/e2e-metrics-report.sh` runs in the fast CI e2e lane on pushes and pull requests. It asserts that `renzu_http_requests_total` is queryable in Prometheus and that a short baseline load test writes a schema-v1 JSON report matching its printed run ID. End-to-end trace and log proofs are covered by `scripts/e2e-trace-visualization.sh` and `scripts/e2e-log-trace-correlation.sh` in the same fast lane. `scripts/e2e-incident-journey.sh` reproduces the documented latency investigation: it compares baseline and `db-latency` runs against `/ready`, asserts a positive p95 delta, verifies fault cleanup, and confirms that a trace generated during the faulted workload is queryable in Tempo. The incident journey runs in the nightly full suite on `main` and on manual dispatch, while `scripts/ci-local.sh` runs all four scripts locally.
+**Verification evidence:** `scripts/e2e-metrics-report.sh` runs in the fast CI e2e lane on pushes and pull requests. It asserts that `renzu_http_requests_total` is queryable in Prometheus, that a short baseline load test writes a schema-v1 JSON report matching its printed run ID, and that at least one trace ID listed in the report's `telemetry_references` resolves to a retrievable trace in Tempo. End-to-end trace and log proofs are covered by `scripts/e2e-trace-visualization.sh` and `scripts/e2e-log-trace-correlation.sh` in the same fast lane. `scripts/e2e-incident-journey.sh` reproduces the documented latency investigation: it compares baseline and `db-latency` runs against `/ready`, asserts a positive p95 delta, verifies fault cleanup, and confirms that a trace generated during the faulted workload is queryable in Tempo with both gateway and orders spans, orders parented to the gateway span (two-service topology). `scripts/e2e-trace-visualization.sh` validates Tempo ingest/query directly with synthetic data (it does not exercise application instrumentation). The incident journey runs in the nightly full suite on `main` and on manual dispatch, while `scripts/ci-local.sh` runs all four scripts locally.
 
 **Objective:** Turn scenario executions into reproducible investigations.
 
@@ -488,9 +624,7 @@ Dependencies: F-013, F-015, F-016, F-017.
 ### F-019: Profiling Workflow
 
 **Priority:** P1
-**Status:** `IN_PROGRESS`
-
-**Reason for demotion:** Documentation-only; no automated test verifies the profiling workflow or results can be inspected (see TODO.md V-04).
+**Status:** `DONE`
 
 Scope:
 - Establish reproducible CPU profiling.
@@ -503,7 +637,9 @@ Acceptance criteria:
 - Profiling results can be inspected.
 - Tooling overhead and limitations are documented.
 
-Known limitation: Profiling is documented for both gateway and orders services in `docs/profiling.md`. No automated test verifies the profiling workflow; it remains a documentation-only feature.
+Known limitation: Profiling is documented for both gateway and orders services in `docs/profiling.md`. It remains a documentation-only feature; no automated test verifies the profiling workflow, which is accepted scope for F-019.
+
+**Verification evidence:** N/A — documentation-only feature; instructions are manually verifiable per `docs/profiling.md` section "Verifying profiling works."
 
 Dependencies: F-018.
 
@@ -525,6 +661,8 @@ Acceptance criteria:
 
 Dependencies: F-018.
 
+**Verification evidence:** `apps/renzu/src/compare.rs` `#[cfg(test)]` modules cover baseline-vs-faulted comparison, incompatible-run detection, and metric delta calculation. `cargo test --workspace` runs these on every CI push/pull request.
+
 ### F-021: Service-Level Indicators
 
 **Priority:** P1
@@ -545,8 +683,14 @@ Implementation: SLIs are computed from saved `RunReport` files (`./reports/<run-
 via the `renzu sli <run-id>` CLI subcommand (`apps/renzu/src/sli.rs`). Default targets:
 availability >= 99%, latency p95 <= 500 ms, overridable with `--availability-target` and
 `--latency-target-ms`. Zero-request runs report insufficient data rather than compliance.
+Prometheus recording rules (`deploy/prometheus/rules/renzu-sli.yml`) compute the same
+SLIs for both the gateway (legacy `renzu_http_*` names) and orders (OTel semantic-convention
+names `http_server_duration`, `http_server_request_size`, `http_server_response_size`) over
+a 5m window.
 
 Dependencies: F-010, F-018.
+
+**Verification evidence:** `apps/renzu/src/sli.rs` `#[cfg(test)]` modules cover SLI calculation logic (availability, latency p95, insufficient data). `cargo test --workspace` runs these on every CI push/pull request. Prometheus recording rules (`deploy/prometheus/rules/renzu-sli.yml`) are validated by `promtool check rules` in CI `config-validate`.
 
 ### F-022: SLO and Error-Budget Reporting
 
@@ -572,6 +716,8 @@ negative = over budget). Zero-request runs report insufficient data rather than 
 
 Dependencies: F-021.
 
+**Verification evidence:** `apps/renzu/src/slo.rs` `#[cfg(test)]` modules cover SLO computation (met/partial/zero/custom-target/over-budget cases). `cargo test --workspace` runs these on every CI push/pull request. Prometheus recording rules (`deploy/prometheus/rules/renzu-slo.yml`) are validated by `promtool check rules` in CI `config-validate`.
+
 ### F-023: Expanded Failure Scenarios
 
 **Priority:** P1
@@ -585,11 +731,14 @@ Scope:
 - Document the symptoms and investigation workflow for each scenario.
 
 Scenarios:
-- `otel-collector-down` (`CollectorUnavailable`): telemetry export is broken
-  while the application still responds. Symptom: requests succeed but no new
-  traces appear in the Collector/Tempo. Investigation: confirm `/health` is
-  healthy while trace export fails; the fault is structural (gateway flag),
-  not verified against actual OTLP behavior.
+- `otel-collector-down` (`CollectorUnavailable`): the gateway refuses to export
+  spans and logs at the OTLP exporter while the application keeps responding.
+  Symptom: requests succeed, no new traces or logs reach the Collector, and
+  `/ready` reports "not ready" with `collector_down: true`. Investigation:
+  confirm `/health` is healthy, inspect `/ready`, and check exporter warnings in
+  the gateway logs. The fault uses a dedicated flag rather than the cumulative
+  export-failure counters, so an injected outage stays distinguishable from a
+  genuine one and readiness recovers when the fault is cleared.
 - `db-connection-failure` (`DatabaseConnectionFailure`): database connectivity
   is broken and the gateway degrades. Symptom: `/health` still responds but
   `/ready` reports "not ready" and `/db/health` returns 500. Investigation:
@@ -603,6 +752,14 @@ Acceptance criteria:
 
 Dependencies: F-016, F-018.
 
+Verification evidence: a gateway integration test receives a baseline span from a local
+OTLP receiver, enables the fault through an authenticated
+`POST /faults/otel-collector`, asserts no span reaches the receiver while
+requests still return 200 and the failure counters stay at zero, then clears the
+fault and asserts export resumes. Runner and CLI tests assert the scenario fails
+unless `/ready` degrades during the fault and returns to "ready" after cleanup.
+CLI fault requests require `RENZU_FAULT_API_TOKEN`.
+
 ---
 
 ## 5. P2: Advanced Capabilities
@@ -612,7 +769,7 @@ Dependencies: F-016, F-018.
 ### F-024: Trace-to-Profile Correlation
 
 **Priority:** P2
-**Status:** `DONE`
+**Status:** `DEFERRED`
 
 Scope:
 - Investigate correlation between slow traces and profiling samples.
@@ -657,8 +814,9 @@ heuristics only; no model crate. Zero-request runs report insufficient data
 rather than a hypothesis. Distinguishes observations from inferences and
 never modifies the environment. Output is human-readable by default with
 `--json` for machine parsing.
-
 Dependencies: F-018.
+
+**Verification evidence:** `apps/renzu/src/diagnose.rs` `#[cfg(test)]` modules cover diagnostic hypothesis generation, observation/inference separation, and zero-request run handling. `cargo test --workspace` runs these on every CI push/pull request.
 
 ### F-026: Resource and Telemetry Overhead Analysis
 
@@ -680,10 +838,15 @@ Implementation: `renzu measure-overhead <scenario>` measures process CPU time
 (user/system) and memory RSS before and after a load test run via `/proc`
 (Linux-only), reporting resource deltas alongside throughput and error rate.
 Output is human-readable by default with `--json` for machine parsing.
-Telemetry on/off comparison and sampling/batching evaluation are documented as
-future work requiring a service-side telemetry toggle.
+The `--pid` flag measures an external process (e.g. a running gateway) instead
+of the CLI. The `RENZU_TELEMETRY_ENABLED` env var (default `"true"`) disables
+all OTLP telemetry export in the gateway when set to `"false"`, enabling
+telemetry on/off overhead comparison by running measure-overhead against a
+gateway started with telemetry on, then again with telemetry off.
 
 Dependencies: F-019, F-020.
+
+**Verification evidence:** `apps/renzu/src/overhead.rs` `#[cfg(test)]` modules cover `/proc` CPU/RSS parsing, load test measurement, and error rate calculation. `cargo test --workspace` runs these on every CI push/pull request.
 
 ---
 

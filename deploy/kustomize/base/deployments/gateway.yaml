@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: renzu
+  labels:
+    app: gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      containers:
+        - name: gateway
+          image: ghcr.io/mavomen/gateway:0.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: RENZU_HOST
+              value: "0.0.0.0"
+            - name: RENZU_PORT
+              value: "8080"
+            - name: RENZU_LOG_LEVEL
+              value: "info"
+            - name: RENZU_DATABASE_URL
+              value: "postgres://renzu:renzu@postgres:5432/renzu"
+            - name: RENZU_ORDERS_URL
+              value: "http://orders:8081"
+            - name: RENZU_OTLP_ENDPOINT
+              value: "http://otel-collector:4318/v1/traces"
+            - name: RENZU_OTLP_METRICS_ENDPOINT
+              value: "http://otel-collector:4318/v1/metrics"
+            - name: RENZU_FAULT_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: renzu-secrets
+                  key: RENZU_FAULT_API_TOKEN
+          resources:
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10

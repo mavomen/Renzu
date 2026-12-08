@@ -273,6 +273,10 @@ mod tests {
             telemetry_references: Vec::new(),
             warnings: Vec::new(),
             schema_version: 1,
+            slo_availability_met: true,
+            slo_latency_met: true,
+            slo_availability_budget_remaining: -0.01,
+            slo_latency_budget_remaining: 491.0,
         }
     }
 

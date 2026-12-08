@@ -75,7 +75,7 @@ Every implemented service:
 - Uses Tokio and Axum.
 - Exposes health and readiness endpoints.
 - Emits structured logs, traces, and metrics using `tracing` and OpenTelemetry-compatible export.
-- Forwards an inbound `traceparent` header on outbound calls. A global W3C propagator is not installed, so service spans are not guaranteed to share a trace ID.
+- Installs a W3C `TraceContextPropagator`, extracts inbound `traceparent`, and injects the active span context on outbound calls so service spans share one trace.
 - Never logs credentials or sensitive payloads.
 
 ### 3.2 Telemetry pipeline (**Implemented in MVP**)
@@ -114,8 +114,10 @@ Scenarios are declarative, validated configuration. They are never executed as s
 
 Implemented approach:
 
-- Faults (database latency, error rate, downstream timeout) are enabled by application-level configuration, such as a control endpoint or configuration reload on the target service, rather than by manipulating the host.
-- Control endpoints are disabled by default, enabled only through explicit configuration, and bound to `127.0.0.1`. Their parameters are bounded and validated.
+- Faults (database latency, error rate, downstream timeout, telemetry export blocking) are enabled by application-level configuration, such as a control endpoint or configuration reload on the target service, rather than by manipulating the host.
+- Control endpoints are disabled by default. Setting `RENZU_FAULT_API_TOKEN` on the gateway registers `/faults/*` routes and makes the token mandatory as a bearer credential on every fault request. The Compose published port is bound to `127.0.0.1`; the container itself binds `0.0.0.0` so Compose networking works. Their parameters are bounded and validated.
+- Each fault enable accepts a bounded `ttl_seconds` (1–3600, default 300) and a `source` field; the TTL is a dead-man's switch that auto-expires the fault without a follow-up `DELETE`.
+- Every enable, disable, and auto-expiry emits a structured `gateway::fault_audit` event with action, fault, source, ttl, and expires_at fields.
 - Each fault has explicit enable and disable operations.
 - Cleanup is verified, not assumed. A failed cleanup is reported as a failure.
 - Faults affect only project-owned containers.
@@ -140,7 +142,7 @@ The storage format and location are decided in M3. Telemetry availability and ex
 ## 4. Request and Telemetry Flow
 
 1. The load generator (or a manual request) sends an HTTP request to the entry service.
-2. The entry service starts a root span, then calls the downstream service and PostgreSQL. An inbound `traceparent` header is forwarded, but no global W3C propagator is installed, so the resulting service spans are not guaranteed to share one trace ID.
+2. The entry service extracts an inbound `traceparent` into its server span (or starts a root span when none is present), then injects that span's context into the downstream HTTP call. Both services emit spans with the same trace ID, with the orders span parented to the gateway span.
 3. Each service emits logs, spans, and metrics using OTLP to the Collector.
 4. The Collector batches telemetry and exports traces to Tempo, metrics to Prometheus, and logs to Loki.
 5. The developer inspects traces in Grafana Explore (Tempo), metrics and dashboards in Grafana, and logs through Loki in Grafana Explore.
@@ -151,9 +153,9 @@ Metrics reach Prometheus through the Collector's Prometheus exporter at `:9464` 
 
 ## 5. Cross-Signal Correlation
 
-- **Logs to traces:** OTLP log records carry the trace ID and span ID of the active span. Loki stores those fields in the log line, and Grafana provisions a derived field that links a matching log to the Tempo trace. Trace-to-log UI linking is not configured, and `scripts/e2e-log-trace-correlation.sh` verifies only the log-to-trace path.
+- **Logs to traces:** OTLP log records carry the trace ID and span ID of the active span. Loki stores those fields in the log line, and Grafana provisions a derived field that links a matching log to the Tempo trace. Trace-to-log UI linking is not configured; `scripts/e2e-log-trace-correlation.sh` verifies the log-to-trace path and the gateway-to-orders span topology.
 - **Metrics to traces:** Not implemented in the MVP. Do not claim exemplar or other metric-to-trace links.
-- **Run reports to telemetry:** Reports store best-effort Tempo and Grafana Explore links built from client-generated `traceparent` IDs. Because no global propagator is installed, a link may not resolve to a service span. Reports do not copy telemetry.
+- **Run reports to telemetry:** Reports store best-effort Tempo and Grafana Explore links built from client-generated `traceparent` IDs. The services extract and inject W3C Trace Context, so those IDs are shared by gateway and orders spans; links remain best-effort because they depend on export timing. Reports do not copy telemetry.
 
 Known correlation gaps must be documented next to the feature that has them.
 
@@ -223,10 +225,10 @@ Significant decisions are recorded as ADRs in `docs/decisions/`.
 | 0005 | OpenTelemetry Collector pipeline | Accepted (M1) |
 | 0006 | Trace backend selection (Tempo) | Accepted (M1) |
 | TBD | Minimum supported Rust toolchain | Open |
-| TBD | CLI orchestration: direct Compose control vs documented layer | Open |
-| TBD | Metrics path: Collector export vs Prometheus scraping | Open (M2) |
-| TBD | Fault-injection control mechanism | Open (M3) |
-| TBD | Report storage format and location | Open (M3) |
+| TBD | CLI orchestration: direct Compose control vs documented layer | Accepted (ADR-001) |
+| TBD | Metrics path: Collector export vs Prometheus scraping | Accepted (ADR-0005) |
+| TBD | Fault-injection control mechanism | Accepted (H-02) |
+| TBD | Report storage format and location | Accepted (F-018) |
 | TBD | Default load-test resource limits | Open (M3) |
 | TBD | Profiling approach | Open (M5) |
 
@@ -236,8 +238,8 @@ When an ADR is accepted, update this table and any affected markers above.
 
 ## 10. Known Limitations and Assumptions
 
-- This document reflects planning only. No claim here has been verified against running code.
-- The Packt reference repository has not yet been inspected. Do not rely on assumptions about its structure, license, or compatibility until the M0 reconnaissance records them.
+- This document reflects planning for not-yet-implemented components; implemented claims are verified against running code.
+- The Packt reference repository was inspected during M0; findings recorded in ADR-0001 (Accepted).
 - Service names, service count, and exact telemetry paths may change after reconnaissance and early implementation.
 - Linux is the primary development platform. Other platforms are untested.
 - Local-machine measurements are not general performance guarantees.

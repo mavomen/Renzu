@@ -9,17 +9,15 @@
 //! interrupted (Ctrl+C) mid-test, fault cleanup is not guaranteed — this is a
 //! known limitation.
 
+use crate::grafana;
 use crate::scenarios::default_registry;
 use crate::scenarios::runner;
+use crate::target::{default_registry as target_default_registry, resolve_target};
 use hdrhistogram::Histogram;
-use reqwest::{blocking::Client as BlockingClient, Client};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::runtime::Runtime;
-
-/// Base URL of the gateway fault-control and health API.
-const GATEWAY_BASE_URL: &str = "http://127.0.0.1:8080";
 
 /// Validation limits.
 const MIN_DURATION_SECS: u64 = 1;
@@ -242,6 +240,8 @@ impl LoadTestResult {
 pub enum LoadTestError {
     #[error("unknown scenario: {0}")]
     UnknownScenario(String),
+    #[error("unknown target: {0}")]
+    UnknownTarget(String),
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("gateway health check failed: {0}")]
@@ -256,9 +256,9 @@ impl LoadTestError {
     /// Convert into a [`CliError`](crate::CliError) with the appropriate exit code.
     pub fn to_cli_error(&self) -> crate::CliError {
         match self {
-            LoadTestError::InvalidConfig(_) | LoadTestError::UnknownScenario(_) => {
-                crate::CliError::Usage(self.to_string())
-            }
+            LoadTestError::InvalidConfig(_)
+            | LoadTestError::UnknownScenario(_)
+            | LoadTestError::UnknownTarget(_) => crate::CliError::Usage(self.to_string()),
             LoadTestError::GatewayUnreachable(_) | LoadTestError::EnableFault(_) => {
                 crate::CliError::Orchestration(self.to_string())
             }
@@ -312,7 +312,7 @@ pub fn validate_config(config: &LoadTestConfig) -> Result<(), LoadTestError> {
 /// Returns a [`LoadTestError`] if the gateway is unreachable, the fault cannot
 /// be enabled or disabled, or load generation fails. The fault is always
 /// disabled on the way out, even when load generation fails.
-pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTestError> {
+pub async fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTestError> {
     validate_config(config)?;
 
     let registry = default_registry();
@@ -320,18 +320,23 @@ pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTest
         .find(&config.scenario)
         .ok_or_else(|| LoadTestError::UnknownScenario(config.scenario.clone()))?;
 
-    // Blocking client for gateway health checks and fault enable/disable.
-    // The scenarios runner keeps using this blocking client unchanged.
-    let client = BlockingClient::builder()
+    let target_registry = target_default_registry();
+    let target = resolve_target(&target_registry, "local").map_err(LoadTestError::UnknownTarget)?;
+
+    // Async client for gateway health checks, fault enable/disable, and load
+    // generation — all driven without a blocking client or a separate Tokio
+    // runtime.
+    let client = Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()
         .map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
 
     // Verify the gateway is up before enabling any fault.
-    let health_url = format!("{GATEWAY_BASE_URL}/health");
+    let health_url = target.health_url();
     let health_response = client
         .get(&health_url)
         .send()
+        .await
         .map_err(|e| LoadTestError::GatewayUnreachable(e.to_string()))?;
     if !health_response.status().is_success() {
         return Err(LoadTestError::GatewayUnreachable(format!(
@@ -340,21 +345,44 @@ pub fn run_load_test(config: &LoadTestConfig) -> Result<LoadTestResult, LoadTest
         )));
     }
 
-    // Enable the scenario's fault (if any), then always clean up.
-    runner::enable_fault(&client, scenario).map_err(LoadTestError::EnableFault)?;
+    let grafana_base = grafana::grafana_base_url();
 
-    // Async client for load generation, driven by a Tokio runtime created
-    // here so `main.rs` can stay synchronous.
-    let runtime = Runtime::new().map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
-    let async_client = Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| LoadTestError::HttpClient(e.to_string()))?;
-    let config = config.clone();
-    let generate_result =
-        runtime.block_on(async move { generate_load(&async_client, &config).await });
+    // Annotate the experiment window in Grafana (best-effort; failures are
+    // warnings, never errors).
+    let annotation_id = match grafana::create_annotation(
+        &client,
+        &grafana_base,
+        &config.scenario,
+        scenario.fault.label(),
+    )
+    .await
+    {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!("failed to create Grafana annotation: {e}");
+            None
+        }
+    };
 
-    let disable_result = runner::disable_fault(&client, scenario);
+    // Enable the scenario's fault (if any), then always clean up. The TTL is a
+    // dead-man's switch: it outlives the planned workload but cannot pin a
+    // fault open if this process crashes before cleanup.
+    let ttl_seconds =
+        runner::fault_ttl_seconds(Some(config.duration)).map_err(LoadTestError::EnableFault)?;
+    runner::enable_fault(&client, target, scenario, ttl_seconds)
+        .await
+        .map_err(LoadTestError::EnableFault)?;
+
+    let generate_result = generate_load(&client, config).await;
+
+    let disable_result = runner::disable_fault(&client, target, scenario).await;
+
+    // Close the annotation (best-effort).
+    if let Some(id) = &annotation_id {
+        if let Err(e) = grafana::close_annotation(&client, &grafana_base, id).await {
+            tracing::warn!("failed to close Grafana annotation: {e}");
+        }
+    }
 
     let mut result = match generate_result {
         Ok(result) => result,
@@ -649,8 +677,122 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
+/// Minimal HTTP/1.1 stub server for deterministic loadgen testing.
+///
+/// Binds to an ephemeral port and answers GET requests with configurable
+/// delay and error rate via query parameters or defaults.
+///
+/// Query parameters (per-request, override defaults):
+///   ?delay_ms=N    artificial delay before responding (ms)
+///   ?error_rate=R  probability of a 500 response (0.0-1.0)
+#[cfg(test)]
+mod stub_service {
+    use rand::Rng as _;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    pub struct StubService {
+        pub addr: SocketAddr,
+        delay_ms: Arc<AtomicU64>,
+        error_bps: Arc<AtomicU64>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl StubService {
+        pub async fn new() -> std::io::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let delay_ms = Arc::new(AtomicU64::new(0));
+            let error_bps = Arc::new(AtomicU64::new(0));
+            let (d, e) = (Arc::clone(&delay_ms), Arc::clone(&error_bps));
+            let task = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = match listener.accept().await {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    let delay = d.load(Ordering::Relaxed);
+                    let err_bps = e.load(Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = match stream.read(&mut buf).await {
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (_path, query) = path.split_once('?').unwrap_or((path, ""));
+                        let mut delay = delay;
+                        let mut err_bps = err_bps;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                match k {
+                                    "delay_ms" => {
+                                        if let Ok(d) = v.parse::<u64>() {
+                                            delay = d;
+                                        }
+                                    }
+                                    "error_rate" => {
+                                        if let Ok(r) = v.parse::<f64>() {
+                                            err_bps = (r * 10_000.0) as u64;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if delay > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let is_error =
+                            err_bps > 0 && rand::thread_rng().gen_range(0..10_000) < err_bps;
+                        let final_status = if is_error { 500 } else { 200 };
+                        let body = format!("stub status={}\n", final_status);
+                        let status_text = if final_status == 200 { "OK" } else { "Error" };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            final_status,
+                            status_text,
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            Ok(Self {
+                addr,
+                delay_ms,
+                error_bps,
+                _task: task,
+            })
+        }
+
+        pub fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub fn set_delay_ms(&self, ms: u64) {
+            self.delay_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub fn set_error_rate(&self, rate: f64) {
+            self.error_bps
+                .store((rate * 10_000.0) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::stub_service::StubService;
     use super::*;
 
     fn valid_config() -> LoadTestConfig {
@@ -796,5 +938,48 @@ mod tests {
             crate::CliError::Orchestration(_) => {}
             other => panic!("expected Orchestration, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stub_service_fixed_delay_shown_in_percentiles() {
+        let stub = StubService::new().await.expect("stub service should start");
+        stub.set_delay_ms(50);
+        let mut config = valid_config();
+        config.url = format!("{}/health", stub.url());
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client should build");
+        let result = generate_load(&client, &config)
+            .await
+            .expect("loadgen should run");
+        assert!(result.total > 0, "should have made requests");
+        assert!(
+            result.latency.p50_ms >= 40.0,
+            "p50 should reflect injected delay, got {}",
+            result.latency.p50_ms
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stub_service_error_rate_produces_failures() {
+        let stub = StubService::new().await.expect("stub service should start");
+        stub.set_error_rate(0.5);
+        let mut config = valid_config();
+        config.url = format!("{}/health", stub.url());
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client should build");
+        let result = generate_load(&client, &config)
+            .await
+            .expect("loadgen should run");
+        assert!(result.total > 0, "should have made requests");
+        assert!(
+            result.failed > 0,
+            "should have failures with 50% error rate, got {}/{}",
+            result.failed,
+            result.total
+        );
     }
 }

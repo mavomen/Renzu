@@ -1,11 +1,13 @@
+use crate::telemetry::Redacted;
 use serde::Deserialize;
+use std::fmt;
 use std::net::SocketAddr;
 
 /// Runtime configuration for the gateway HTTP service.
 ///
 /// Values are read from environment variables with sensible defaults so the
 /// service can be started without a config file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Config {
     /// Host the HTTP server binds to.
     pub host: String,
@@ -17,6 +19,26 @@ pub struct Config {
     pub database_url: String,
     /// Orders service URL (e.g. http://orders:8081).
     pub orders_url: String,
+    /// Bearer token that enables and protects the fault-control API. When
+    /// absent, the fault routes are not registered at all.
+    pub fault_api_token: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    /// Keep the connection string out of startup logs and OTLP log records.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("log_level", &self.log_level)
+            .field("database_url", &Redacted(()))
+            .field("orders_url", &self.orders_url)
+            .field(
+                "fault_api_token",
+                &self.fault_api_token.as_ref().map(|_| Redacted(())),
+            )
+            .finish()
+    }
 }
 
 impl Config {
@@ -28,6 +50,8 @@ impl Config {
     /// - `RENZU_LOG_LEVEL` (default `info`)
     /// - `RENZU_DATABASE_URL` (default `postgres://renzu:renzu@127.0.0.1:5432/renzu`, local-only)
     /// - `RENZU_ORDERS_URL` (default `http://orders:8081`, local-only)
+    /// - `RENZU_FAULT_API_TOKEN` (unset by default; setting it enables the
+    ///   fault-control API and is required as a bearer token on its requests)
     /// - `RENZU_OTLP_ENDPOINT` (read by `Telemetry`, default
     ///   `http://127.0.0.1:4318/v1/traces`)
     pub fn from_env() -> Result<Config, ConfigError> {
@@ -41,6 +65,10 @@ impl Config {
             .unwrap_or_else(|_| "postgres://renzu:renzu@127.0.0.1:5432/renzu".to_string());
         let orders_url =
             std::env::var("RENZU_ORDERS_URL").unwrap_or_else(|_| "http://orders:8081".to_string());
+        let fault_api_token = std::env::var("RENZU_FAULT_API_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
 
         let addr: SocketAddr = format!("{host}:{port}")
             .parse()
@@ -54,6 +82,7 @@ impl Config {
             log_level,
             database_url,
             orders_url,
+            fault_api_token,
         })
     }
 
@@ -78,6 +107,7 @@ mod tests {
         std::env::remove_var("RENZU_LOG_LEVEL");
         std::env::remove_var("RENZU_DATABASE_URL");
         std::env::remove_var("RENZU_ORDERS_URL");
+        std::env::remove_var("RENZU_FAULT_API_TOKEN");
 
         let config = Config::from_env().expect("defaults should load");
         assert_eq!(config.host, "127.0.0.1");
@@ -89,6 +119,7 @@ mod tests {
         );
         assert_eq!(config.orders_url, "http://orders:8081");
         assert_eq!(config.bind_addr(), "127.0.0.1:8080");
+        assert_eq!(config.fault_api_token, None);
     }
 
     #[test]
@@ -102,6 +133,7 @@ mod tests {
             "postgres://user:pass@localhost:5432/db",
         );
         std::env::set_var("RENZU_ORDERS_URL", "http://orders:9091");
+        std::env::set_var("RENZU_FAULT_API_TOKEN", "local-token");
 
         let config = Config::from_env().expect("overrides should load");
         assert_eq!(config.host, "0.0.0.0");
@@ -112,12 +144,61 @@ mod tests {
             "postgres://user:pass@localhost:5432/db"
         );
         assert_eq!(config.orders_url, "http://orders:9091");
+        assert_eq!(config.fault_api_token.as_deref(), Some("local-token"));
 
         std::env::remove_var("RENZU_HOST");
         std::env::remove_var("RENZU_PORT");
         std::env::remove_var("RENZU_LOG_LEVEL");
         std::env::remove_var("RENZU_DATABASE_URL");
         std::env::remove_var("RENZU_ORDERS_URL");
+        std::env::remove_var("RENZU_FAULT_API_TOKEN");
+    }
+
+    #[test]
+    fn fault_api_token_treats_empty_values_as_disabled() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        std::env::set_var("RENZU_FAULT_API_TOKEN", "   ");
+        let config = Config::from_env().expect("blank token should be treated as absent");
+        assert_eq!(config.fault_api_token, None);
+        std::env::remove_var("RENZU_FAULT_API_TOKEN");
+    }
+
+    #[test]
+    fn debug_output_redacts_database_url() {
+        let config = Config {
+            host: "0.0.0.0".to_string(),
+            port: 8080,
+            log_level: "info".to_string(),
+            database_url: "postgres://user:supersecret@localhost:5432/db".to_string(),
+            orders_url: "http://orders:8081".to_string(),
+            fault_api_token: Some("fault-token-secret".to_string()),
+        };
+
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("supersecret"),
+            "password leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("postgres://"),
+            "database URL leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "expected redaction: {rendered}"
+        );
+        assert!(
+            rendered.contains("http://orders:8081"),
+            "non-sensitive fields should remain visible: {rendered}"
+        );
+        assert!(
+            !rendered.contains("fault-token-secret"),
+            "fault API token leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("fault_api_token: Some([REDACTED])"),
+            "expected redacted token field: {rendered}"
+        );
     }
 
     #[test]

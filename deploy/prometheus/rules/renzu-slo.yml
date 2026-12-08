@@ -1,0 +1,95 @@
+groups:
+  - name: renzu_slo
+    rules:
+      # --- SLO recording rules (F-022 / P-03) ---
+      #
+      # Evaluates SLO compliance against targets using the SLI recording rules
+      # in renzu-sli.yml (availability >= 0.99, latency p95 <= 500ms).
+      # Targets match the `renzu slo` CLI defaults (lib.rs:129-133).
+      #
+      # All rules are grouped by service.name to match the SLI recording rules.
+
+      # Availability SLO met: 1.0 when availability >= target, else 0.0.
+      - record: renzu_slo_availability_met
+        expr: >
+          renzu_sli_availability >= bool 0.99
+
+      # Latency SLO met: 1.0 when p95 <= target (0.5s = 500ms), else 0.0.
+      - record: renzu_slo_latency_met
+        expr: >
+          renzu_sli_latency_p95_seconds <= bool 0.5
+
+      # Availability error-budget remaining (target - observed).
+      - record: renzu_slo_availability_budget_remaining
+        expr: >
+          0.99 - renzu_sli_availability
+
+      # Latency error-budget remaining (target - observed, in seconds).
+      - record: renzu_slo_latency_budget_remaining
+        expr: >
+          0.5 - renzu_sli_latency_p95_seconds
+
+      # --- Burn-rate alerting rules ---
+      #
+      # Fast burn: budget consumed >= 10x allowed rate over 5m window.
+      # Slow burn: budget consumed >= 1x allowed rate over 1h window.
+
+      # Availability fast burn: error rate >= 10x allowed error budget rate.
+      - alert: RenzuSLOAvailabilityFastBurn
+        expr: >
+          sum(rate(renzu_http_request_errors_total[5m]))
+          /
+          (1 - 0.99) * sum(rate(renzu_http_requests_total[5m]))
+          >= 10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Renzu SLO availability fast burn"
+          description: 'Service {{ $labels.service.name }} is consuming its availability error budget 10x faster than allowed over the last 5m.'
+
+      # Availability slow burn: error rate >= 1x allowed error budget rate over 1h.
+      - alert: RenzuSLOAvailabilitySlowBurn
+        expr: >
+          sum(rate(renzu_http_request_errors_total[1h]))
+          /
+          (1 - 0.99) * sum(rate(renzu_http_requests_total[1h]))
+          >= 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renzu SLO availability slow burn"
+          description: 'Service {{ $labels.service.name }} is consuming its availability error budget at or above the allowed rate over the last 1h.'
+
+      # Latency fast burn: p95 violation rate >= 10x allowed over 5m.
+      # Fraction of requests exceeding 500ms SLO, divided by allowed error fraction (0.05).
+      # Violations = total requests - requests <= 500ms (bucket le="0.5").
+      - alert: RenzuSLOLatencyFastBurn
+        expr: >
+          (sum(rate(renzu_http_request_duration_seconds_bucket{le="+Inf"}[5m]))
+           - sum(rate(renzu_http_request_duration_seconds_bucket{le="0.5"}[5m])))
+          /
+          (0.05 * sum(rate(renzu_http_request_duration_seconds_bucket{le="+Inf"}[5m])))
+          >= 10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Renzu SLO latency fast burn"
+          description: 'Service {{ $labels.service.name }} is consuming its latency error budget 10x faster than allowed over the last 5m.'
+
+      # Latency slow burn: p95 violation rate >= 1x allowed over 1h.
+      - alert: RenzuSLOLatencySlowBurn
+        expr: >
+          (sum(rate(renzu_http_request_duration_seconds_bucket{le="+Inf"}[1h]))
+           - sum(rate(renzu_http_request_duration_seconds_bucket{le="0.5"}[1h])))
+          /
+          (0.05 * sum(rate(renzu_http_request_duration_seconds_bucket{le="+Inf"}[1h])))
+          >= 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renzu SLO latency slow burn"
+          description: 'Service {{ $labels.service.name }} is consuming its latency error budget at or above the allowed rate over the last 1h.'

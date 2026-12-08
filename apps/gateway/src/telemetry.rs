@@ -22,7 +22,7 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::KeyValue;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::runtime::Tokio;
@@ -50,19 +50,28 @@ const DEFAULT_ENVIRONMENT: &str = "local";
 const DEFAULT_OTLP_ENDPOINT: &str = "http://127.0.0.1:4318/v1/traces";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Error returned by exporters while the `otel-collector-down` fault is active.
+fn collector_down_error() -> OTelSdkError {
+    OTelSdkError::InternalFailure("collector-down fault active".to_string())
+}
+
 /// Wraps an OTLP span exporter, counting export failures so readiness can
-/// reflect exporter health.
+/// reflect exporter health. An active collector-down fault blocks exports
+/// without counting them as unexpected failures, so readiness recovers when
+/// the fault is cleared.
 #[derive(Debug)]
 struct CountingSpanExporter {
     inner: opentelemetry_otlp::SpanExporter,
     failures: Arc<AtomicU64>,
+    collector_down: Arc<AtomicBool>,
 }
 
 impl CountingSpanExporter {
-    fn new(exporter: opentelemetry_otlp::SpanExporter) -> Self {
+    fn new(exporter: opentelemetry_otlp::SpanExporter, collector_down: Arc<AtomicBool>) -> Self {
         Self {
             inner: exporter,
             failures: Arc::new(AtomicU64::new(0)),
+            collector_down,
         }
     }
 }
@@ -73,7 +82,11 @@ impl SpanExporter for CountingSpanExporter {
         batch: Vec<SpanData>,
     ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
         let failures = self.failures.clone();
+        let collector_down = self.collector_down.clone();
         async move {
+            if collector_down.load(Ordering::Relaxed) {
+                return Err(collector_down_error());
+            }
             match self.inner.export(batch).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
@@ -90,18 +103,21 @@ impl SpanExporter for CountingSpanExporter {
 }
 
 /// Wraps an OTLP log exporter, counting export failures so readiness can
-/// reflect exporter health.
+/// reflect exporter health. Like the span exporter, it honors the shared
+/// collector-down fault without counting deliberate blocks as outages.
 #[derive(Debug)]
 struct CountingLogExporter {
     inner: opentelemetry_otlp::LogExporter,
     failures: Arc<AtomicU64>,
+    collector_down: Arc<AtomicBool>,
 }
 
 impl CountingLogExporter {
-    fn new(exporter: opentelemetry_otlp::LogExporter) -> Self {
+    fn new(exporter: opentelemetry_otlp::LogExporter, collector_down: Arc<AtomicBool>) -> Self {
         Self {
             inner: exporter,
             failures: Arc::new(AtomicU64::new(0)),
+            collector_down,
         }
     }
 }
@@ -112,7 +128,11 @@ impl opentelemetry_sdk::logs::LogExporter for CountingLogExporter {
         batch: opentelemetry_sdk::logs::LogBatch<'_>,
     ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
         let failures = self.failures.clone();
+        let collector_down = self.collector_down.clone();
         async move {
+            if collector_down.load(Ordering::Relaxed) {
+                return Err(collector_down_error());
+            }
             match self.inner.export(batch).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
@@ -147,7 +167,9 @@ struct TelemetryInner {
     logger_provider: opentelemetry_sdk::logs::SdkLoggerProvider,
     export_failures: Arc<AtomicU64>,
     log_export_failures: Arc<AtomicU64>,
+    collector_down: Arc<AtomicBool>,
     shutdown_done: AtomicBool,
+    enabled: bool,
     /// Guard for the thread-level tracing dispatcher default, used when the
     /// process-wide global default is already installed (e.g. in tests where
     /// multiple tests each call Telemetry::init).
@@ -164,13 +186,25 @@ impl Clone for Telemetry {
 }
 
 impl Telemetry {
-    /// Returns true if no span or log export has failed since the provider was
-    /// created.
+    /// Returns true if no unexpected export failure has occurred and the
+    /// `otel-collector-down` fault is inactive.
     ///
-    /// Counters are cumulative: once a failure occurs, readiness stays degraded
-    /// until the process restarts.
+    /// Failure counters are cumulative: once a real failure occurs, readiness
+    /// stays degraded until the process restarts. The injected collector-down
+    /// fault is reported by its own flag and clears on recovery.
     pub fn export_healthy(&self) -> bool {
-        self.export_failures() == 0 && self.log_export_failures() == 0
+        !self.collector_down() && self.export_failures() == 0 && self.log_export_failures() == 0
+    }
+
+    /// Enable or disable the `otel-collector-down` fault. While enabled, span
+    /// and log exporters return errors instead of sending telemetry.
+    pub fn set_collector_down(&self, down: bool) {
+        self.inner.collector_down.store(down, Ordering::Relaxed);
+    }
+
+    /// Whether the collector-down fault is currently active.
+    pub fn collector_down(&self) -> bool {
+        self.inner.collector_down.load(Ordering::Relaxed)
     }
 
     /// Number of failed span export batches since the provider was created.
@@ -188,16 +222,23 @@ impl Telemetry {
         self.log_export_failures() == 0
     }
 
-    /// Build a handle with preset failure counters for unit tests.
-    #[cfg(test)]
-    pub(crate) fn with_counters(span_failures: u64, log_failures: u64) -> Self {
+    /// Returns true if telemetry is enabled (OTLP export and metrics layer active).
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled
+    }
+
+    /// Build a handle with preset failure counters for tests.
+    #[doc(hidden)]
+    pub fn with_counters(span_failures: u64, log_failures: u64) -> Self {
         Self {
             inner: Arc::new(TelemetryInner {
                 provider: SdkTracerProvider::builder().build(),
                 logger_provider: SdkLoggerProvider::builder().build(),
                 export_failures: Arc::new(AtomicU64::new(span_failures)),
                 log_export_failures: Arc::new(AtomicU64::new(log_failures)),
+                collector_down: Arc::new(AtomicBool::new(false)),
                 shutdown_done: AtomicBool::new(false),
+                enabled: true,
                 _dispatch_guard: None,
             }),
         }
@@ -321,6 +362,31 @@ impl Telemetry {
     /// OpenTelemetry log bridge layer are installed as the global tracing
     /// subscriber using `log_level`. Export failures are logged, never fatal.
     pub fn init(log_level: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let telemetry_enabled = std::env::var("RENZU_TELEMETRY_ENABLED")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(true);
+
+        if !telemetry_enabled {
+            return Ok(Self {
+                inner: Arc::new(TelemetryInner {
+                    provider: SdkTracerProvider::builder().build(),
+                    logger_provider: SdkLoggerProvider::builder().build(),
+                    export_failures: Arc::new(AtomicU64::new(0)),
+                    log_export_failures: Arc::new(AtomicU64::new(0)),
+                    collector_down: Arc::new(AtomicBool::new(false)),
+                    shutdown_done: AtomicBool::new(false),
+                    enabled: false,
+                    _dispatch_guard: None,
+                }),
+            });
+        }
+
+        // Extract inbound and inject outbound W3C Trace Context so spans from
+        // both services join one trace when a request crosses the boundary.
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+
         let endpoint = std::env::var("RENZU_OTLP_ENDPOINT")
             .unwrap_or_else(|_| DEFAULT_OTLP_ENDPOINT.to_string());
 
@@ -338,7 +404,8 @@ impl Telemetry {
             .build()
             .map_err(|e| format!("failed to build OTLP span exporter: {e}"))?;
 
-        let counting_exporter = CountingSpanExporter::new(exporter);
+        let collector_down = Arc::new(AtomicBool::new(false));
+        let counting_exporter = CountingSpanExporter::new(exporter, collector_down.clone());
         let export_failures = counting_exporter.failures.clone();
 
         let provider = SdkTracerProvider::builder()
@@ -360,7 +427,7 @@ impl Telemetry {
             .build()
             .map_err(|e| format!("failed to build OTLP log exporter: {e}"))?;
 
-        let counting_log_exporter = CountingLogExporter::new(log_exporter);
+        let counting_log_exporter = CountingLogExporter::new(log_exporter, collector_down.clone());
         let log_export_failures = counting_log_exporter.failures.clone();
 
         let log_processor = BatchLogProcessor::builder(counting_log_exporter, Tokio).build();
@@ -427,7 +494,9 @@ impl Telemetry {
                 logger_provider,
                 export_failures,
                 log_export_failures,
+                collector_down,
                 shutdown_done: AtomicBool::new(false),
+                enabled: true,
                 _dispatch_guard,
             }),
         })
@@ -503,5 +572,22 @@ mod tests {
         let both_failed = Telemetry::with_counters(2, 3);
         assert_eq!(both_failed.export_failures(), 2);
         assert_eq!(both_failed.log_export_failures(), 3);
+    }
+
+    #[test]
+    fn collector_down_fault_degrades_health_and_recovers() {
+        let telemetry = Telemetry::with_counters(0, 0);
+        telemetry.set_collector_down(true);
+        assert!(telemetry.collector_down());
+        assert!(!telemetry.export_healthy());
+        // The injected fault is not a real export failure, so the cumulative
+        // counters stay clean and readiness can recover when the fault clears.
+        assert_eq!(telemetry.export_failures(), 0);
+        assert_eq!(telemetry.log_export_failures(), 0);
+        assert!(telemetry.log_export_healthy());
+
+        telemetry.set_collector_down(false);
+        assert!(!telemetry.collector_down());
+        assert!(telemetry.export_healthy());
     }
 }

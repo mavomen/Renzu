@@ -115,11 +115,21 @@ impl ScenarioRegistry {
                     .to_string(),
                 fault: FaultType::CollectorUnavailable,
             },
-            Scenario {
-                name: "db-connection-failure".to_string(),
-                description: "Break database connectivity (gateway degrades).".to_string(),
-                fault: FaultType::DatabaseConnectionFailure,
-            },
+        Scenario {
+            name: "db-connection-failure".to_string(),
+            description: "Break database connectivity (gateway degrades).".to_string(),
+            fault: FaultType::DatabaseConnectionFailure,
+        },
+        Scenario {
+            name: "connection-pool-exhaustion".to_string(),
+            description: "Connection-pool exhaustion cascade: database connections fail first, then latency as the pool recovers unevenly.".to_string(),
+            fault: FaultType::CascadingFailure,
+        },
+        Scenario {
+            name: "web-shop".to_string(),
+            description: "Realistic read-heavy workload against gateway and orders with cascading faults.".to_string(),
+            fault: FaultType::CascadingFailure,
+        },
         ];
         Self { scenarios }
     }
@@ -168,6 +178,22 @@ mod tests {
         let registry = default_registry();
         let scenario = registry.find("db-connection-failure").unwrap();
         assert_eq!(scenario.fault, FaultType::DatabaseConnectionFailure);
+    }
+
+    #[test]
+    fn web_shop_uses_cascading_failure() {
+        let registry = default_registry();
+        let scenario = registry.find("web-shop").unwrap();
+        assert_eq!(scenario.fault, FaultType::CascadingFailure);
+        assert!(scenario.description.contains("read-heavy"));
+    }
+
+    #[test]
+    fn connection_pool_exhaustion_uses_cascading_failure() {
+        let registry = default_registry();
+        let scenario = registry.find("connection-pool-exhaustion").unwrap();
+        assert_eq!(scenario.fault, FaultType::CascadingFailure);
+        assert!(scenario.description.contains("cascade"));
     }
 
     #[test]

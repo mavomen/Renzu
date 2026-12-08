@@ -1,10 +1,10 @@
 use axum::{
-    http::{Request, StatusCode},
+    http::{header::WWW_AUTHENTICATE, Request, StatusCode},
     Router,
 };
 
 use gateway::telemetry::{Redacted, Telemetry};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper_util::rt::TokioIo;
 use opentelemetry_proto::tonic::{
     collector::logs::v1::ExportLogsServiceRequest, collector::trace::v1::ExportTraceServiceRequest,
@@ -17,12 +17,19 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 static TELEMETRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SHARED_TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
+
+const FAULT_API_TOKEN: &str = "test-fault-token";
+
+fn bearer_header() -> String {
+    format!("Bearer {FAULT_API_TOKEN}")
+}
 
 /// Serialize tests that mutate telemetry environment variables or install
 /// tracing subscribers; both are process-global.
@@ -39,6 +46,8 @@ fn blocking_telemetry_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
 struct OtlpSpan {
     name: String,
     trace_id: String,
+    span_id: String,
+    parent_span_id: String,
     attributes: HashMap<String, String>,
 }
 
@@ -98,12 +107,16 @@ async fn health_span_exported_to_otlp_receiver() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
@@ -217,12 +230,16 @@ async fn error_span_exported_to_otlp_receiver() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }
@@ -270,6 +287,7 @@ async fn error_span_exported_to_otlp_receiver() {
     let fault_request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             r#"{"message":"simulated gateway error"}"#,
@@ -385,9 +403,19 @@ async fn ready_endpoint_returns_ready() {
         .timeout(std::time::Duration::from_secs(1))
         .build()
         .expect("client");
+    let orders_url = "http://127.0.0.1:1/ready".to_string();
     let fault_state = Arc::new(gateway::server::FaultState::default());
     let telemetry = gateway::telemetry::Telemetry::init("info").expect("telemetry init");
-    let router = gateway::server::app(pool, orders_client, fault_state, telemetry);
+    let router = gateway::server::app(
+        pool,
+        orders_client,
+        orders_url.clone(),
+        fault_state,
+        telemetry,
+        Some(FAULT_API_TOKEN.to_string()),
+        Arc::new(Semaphore::new(100)),
+        None,
+    );
     let request = Request::builder()
         .uri("/ready")
         .method("GET")
@@ -450,19 +478,8 @@ async fn unknown_route_returns_not_found() {
 /// Uses `connect_lazy` so no real database connection is established;
 /// database-dependent endpoints will return "not ready" gracefully.
 fn test_app_with_telemetry() -> (Router, Telemetry) {
-    let pool = Arc::new(
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy("postgres://renzu:renzu@127.0.0.1:5432/renzu")
-            .expect("test database pool should be created"),
-    );
-    let orders_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(1))
-        .build()
-        .expect("orders client should be created");
-    let fault_state = Arc::new(gateway::server::FaultState::default());
     let telemetry = gateway::telemetry::Telemetry::init("info").expect("telemetry init");
-    let router = gateway::server::app(pool, orders_client, fault_state, telemetry.clone());
+    let router = app_with_telemetry(telemetry.clone());
     (router, telemetry)
 }
 
@@ -480,18 +497,69 @@ fn test_app() -> Router {
 /// Build a router using a caller-owned telemetry handle so the provider stays
 /// alive for the duration of a telemetry assertion.
 fn app_with_telemetry(telemetry: Telemetry) -> Router {
-    let pool = Arc::new(
+    let pool = test_pool();
+    let orders_client = test_orders_client();
+    router_with_fault_token(
+        pool,
+        orders_client,
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry,
+        Some(FAULT_API_TOKEN),
+        "http://127.0.0.1:1/ready".to_string(),
+    )
+}
+
+/// Build a router with the fault API disabled, matching the service default.
+fn test_app_without_fault_api() -> Router {
+    let telemetry = SHARED_TELEMETRY
+        .get_or_init(|| Telemetry::init("info").expect("telemetry init"))
+        .clone();
+    let pool = test_pool();
+    let orders_client = test_orders_client();
+    router_with_fault_token(
+        pool,
+        orders_client,
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry,
+        None,
+        "http://127.0.0.1:1/ready".to_string(),
+    )
+}
+
+fn test_pool() -> Arc<sqlx::PgPool> {
+    Arc::new(
         PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy("postgres://renzu:renzu@127.0.0.1:5432/renzu")
             .expect("test database pool should be created"),
-    );
-    let orders_client = reqwest::Client::builder()
+    )
+}
+
+fn test_orders_client() -> reqwest::Client {
+    reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(1))
         .build()
-        .expect("orders client should be created");
-    let fault_state = Arc::new(gateway::server::FaultState::default());
-    gateway::server::app(pool, orders_client, fault_state, telemetry)
+        .expect("orders client should be created")
+}
+
+fn router_with_fault_token(
+    pool: Arc<sqlx::PgPool>,
+    orders_client: reqwest::Client,
+    fault_state: Arc<gateway::server::FaultState>,
+    telemetry: Telemetry,
+    token: Option<&str>,
+    orders_url: String,
+) -> Router {
+    gateway::server::app(
+        pool,
+        orders_client,
+        orders_url,
+        fault_state,
+        telemetry,
+        token.map(str::to_string),
+        Arc::new(Semaphore::new(100)),
+        None,
+    )
 }
 
 /// Collect an axum response body into bytes.
@@ -644,6 +712,181 @@ async fn order_forward_propagates_traceparent() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn order_forward_injects_gateway_trace_context() {
+    let _guard = telemetry_test_guard().await;
+
+    // Local OTLP receiver for the gateway's exported span.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test receiver should bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let endpoint = format!("http://{addr}/v1/traces");
+    let spans: Arc<Mutex<Vec<OtlpSpan>>> = Arc::new(Mutex::new(Vec::new()));
+    let spans_svc = spans.clone();
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let spans = spans_svc.clone();
+        async move {
+            if req.method() == hyper::http::Method::POST && req.uri().path() == "/v1/traces" {
+                let bytes = collect_incoming(req.into_body()).await;
+                if let Ok(request) = ExportTraceServiceRequest::decode(&bytes[..]) {
+                    for resource_spans in request.resource_spans {
+                        for scope_spans in resource_spans.scope_spans {
+                            for span in scope_spans.spans {
+                                let mut attributes = HashMap::new();
+                                for attr in span.attributes {
+                                    attributes.insert(
+                                        attr.key,
+                                        attr.value
+                                            .map(|v| any_value_to_string(&v))
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                spans
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(OtlpSpan {
+                                        name: span.name,
+                                        trace_id: hex::encode(&span.trace_id),
+                                        span_id: hex::encode(&span.span_id),
+                                        parent_span_id: hex::encode(&span.parent_span_id),
+                                        attributes,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<_, hyper::Error>(hyper::Response::new(Empty::<hyper::body::Bytes>::new()))
+        }
+    });
+    let receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Minimal orders service that records the traceparent it receives.
+    let orders_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test orders listener should bind");
+    let orders_addr = orders_listener.local_addr().expect("local addr");
+    let captured_traceparent = Arc::new(Mutex::new(None::<String>));
+    let captured_svc = captured_traceparent.clone();
+    let orders_service =
+        hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            let captured = captured_svc.clone();
+            async move {
+                *captured.lock().unwrap() = req
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = Full::new(hyper::body::Bytes::from_static(
+                    br#"{"status":"fulfilled"}"#,
+                ));
+                Ok::<_, hyper::Error>(
+                    hyper::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .expect("test response should build"),
+                )
+            }
+        });
+    let orders_receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match orders_listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = orders_service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    std::env::set_var("RENZU_OTLP_ENDPOINT", &endpoint);
+    std::env::set_var("RENZU_ORDERS_URL", format!("http://{orders_addr}"));
+    let telemetry = Telemetry::init("info").expect("telemetry should initialize");
+    let router = app_with_telemetry(telemetry.clone());
+
+    // The gateway must not forward this header verbatim: orders has to be
+    // parented to the gateway span, not to the client span.
+    let client_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let client_span_id = "b7ad6b7169203331";
+    let request = Request::builder()
+        .uri("/order/propagation-probe")
+        .method("GET")
+        .header(
+            "traceparent",
+            format!("00-{client_trace_id}-{client_span_id}-01"),
+        )
+        .body(axum::body::Body::empty())
+        .expect("test request should build");
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    telemetry.force_flush();
+
+    let received: Vec<OtlpSpan> = spans.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gateway_span = received
+        .iter()
+        .find(|span| {
+            span.name == "http.request"
+                && span.attributes.get("route") == Some(&"/order/propagation-probe".to_string())
+        })
+        .expect("expected gateway http.request span to be exported");
+    assert_eq!(gateway_span.trace_id, client_trace_id);
+    assert_eq!(gateway_span.parent_span_id, client_span_id);
+
+    let injected = captured_traceparent
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("orders should receive a traceparent header");
+    let parts: Vec<&str> = injected.split('-').collect();
+    assert_eq!(parts.len(), 4, "unexpected traceparent: {injected}");
+    assert_eq!(parts[0], "00");
+    assert_eq!(
+        parts[1], gateway_span.trace_id,
+        "trace ID must be preserved"
+    );
+    assert_eq!(
+        parts[2], gateway_span.span_id,
+        "orders must be parented to the gateway span"
+    );
+    assert_ne!(
+        parts[2], client_span_id,
+        "client span ID must not be forwarded"
+    );
+    assert_eq!(parts[3], "01");
+
+    drop(orders_receiver);
+    drop(receiver);
+    std::env::remove_var("RENZU_ORDERS_URL");
+    std::env::remove_var("RENZU_OTLP_ENDPOINT");
+    telemetry.shutdown();
+}
+
 #[tokio::test]
 async fn enable_db_latency_fault() {
     let _guard = telemetry_test_guard().await;
@@ -651,6 +894,7 @@ async fn enable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
 
@@ -674,6 +918,7 @@ async fn disable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let _ = router
@@ -686,6 +931,7 @@ async fn disable_db_latency_fault() {
     let request = Request::builder()
         .uri("/faults/database-latency")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -707,6 +953,7 @@ async fn enable_controlled_error_fault() {
     let request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(r#"{"message":"test error"}"#))
         .unwrap();
@@ -732,6 +979,7 @@ async fn controlled_error_returns_error_from_order() {
     let request = Request::builder()
         .uri("/faults/controlled-error")
         .method("POST")
+        .header("authorization", bearer_header())
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             r#"{"message":"simulated gateway error"}"#,
@@ -765,6 +1013,7 @@ async fn downstream_timeout_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/downstream-timeout")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -778,6 +1027,7 @@ async fn downstream_timeout_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/downstream-timeout")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -795,6 +1045,7 @@ async fn otel_collector_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/otel-collector")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -813,6 +1064,7 @@ async fn otel_collector_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/otel-collector")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -827,6 +1079,147 @@ async fn otel_collector_fault_toggle() {
     assert_eq!(value["enabled"], false);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn collector_down_fault_blocks_and_resumes_span_export() {
+    let _guard = telemetry_test_guard().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test receiver should bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let endpoint = format!("http://{addr}/v1/traces");
+
+    let spans: Arc<Mutex<Vec<OtlpSpan>>> = Arc::new(Mutex::new(Vec::new()));
+    let spans_svc = spans.clone();
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let spans = spans_svc.clone();
+        async move {
+            if req.method() == hyper::http::Method::POST && req.uri().path() == "/v1/traces" {
+                let bytes = collect_incoming(req.into_body()).await;
+                if let Ok(request) = ExportTraceServiceRequest::decode(&bytes[..]) {
+                    for resource_spans in request.resource_spans {
+                        for scope_spans in resource_spans.scope_spans {
+                            for span in scope_spans.spans {
+                                let mut attributes = HashMap::new();
+                                for attr in span.attributes {
+                                    attributes.insert(
+                                        attr.key,
+                                        attr.value
+                                            .map(|v| any_value_to_string(&v))
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                spans
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(OtlpSpan {
+                                        name: span.name,
+                                        trace_id: hex::encode(&span.trace_id),
+                                        span_id: hex::encode(&span.span_id),
+                                        parent_span_id: hex::encode(&span.parent_span_id),
+                                        attributes,
+                                    });
+                            }
+                        }
+                    }
+                }
+                Ok::<_, hyper::Error>(hyper::Response::new(Empty::<hyper::body::Bytes>::new()))
+            } else {
+                Ok::<_, hyper::Error>(
+                    hyper::Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Empty::<hyper::body::Bytes>::new())
+                        .unwrap(),
+                )
+            }
+        }
+    });
+
+    let receiver = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let svc = service.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    std::env::set_var("RENZU_OTLP_ENDPOINT", &endpoint);
+    let (router, telemetry) = test_app_with_telemetry();
+
+    async fn get_health(router: &Router) {
+        let request = Request::builder()
+            .uri("/health")
+            .method("GET")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+    }
+
+    async fn toggle_fault(router: &Router, method: hyper::http::Method) {
+        let request = Request::builder()
+            .uri("/faults/otel-collector")
+            .method(method)
+            .header("authorization", bearer_header())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // Baseline: a normal request produces an exported span.
+    get_health(&router).await;
+    telemetry.force_flush();
+    let baseline = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert!(baseline > 0, "baseline span should be exported");
+
+    // Fault active: requests still succeed, but no span reaches the receiver
+    // and the injected block is not counted as a genuine export outage.
+    toggle_fault(&router, hyper::http::Method::POST).await;
+    get_health(&router).await;
+    telemetry.force_flush();
+    let during = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert_eq!(
+        during, baseline,
+        "span export should be blocked while the fault is active"
+    );
+    assert_eq!(
+        telemetry.export_failures(),
+        0,
+        "deliberate fault must not count as an export outage"
+    );
+
+    // Recovery: clearing the fault restores span export.
+    toggle_fault(&router, hyper::http::Method::DELETE).await;
+    get_health(&router).await;
+    telemetry.force_flush();
+    let after = spans.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert!(
+        after > during,
+        "span export should resume after the fault is cleared"
+    );
+
+    drop(receiver);
+    std::env::remove_var("RENZU_OTLP_ENDPOINT");
+    telemetry.shutdown();
+}
+
 #[tokio::test]
 async fn database_connection_fault_toggle() {
     let _guard = telemetry_test_guard().await;
@@ -835,6 +1228,7 @@ async fn database_connection_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/database-connection")
         .method("POST")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -882,6 +1276,7 @@ async fn database_connection_fault_toggle() {
     let request = Request::builder()
         .uri("/faults/database-connection")
         .method("DELETE")
+        .header("authorization", bearer_header())
         .body(axum::body::Body::empty())
         .unwrap();
     let response = router
@@ -914,6 +1309,7 @@ async fn root_endpoint_lists_new_fault_endpoints() {
 
     let bytes = collect_body(response).await;
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["fault_api_enabled"], true);
     let endpoints = value["endpoints"]
         .as_array()
         .expect("endpoints should be an array");
@@ -929,6 +1325,263 @@ async fn root_endpoint_lists_new_fault_endpoints() {
         endpoint_names.contains(&"/faults/database-connection".to_string()),
         "endpoints missing /faults/database-connection: {endpoint_names:?}"
     );
+}
+
+#[tokio::test]
+async fn fault_routes_absent_when_fault_api_disabled() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app_without_fault_api();
+    let request = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn root_reports_fault_api_disabled() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app_without_fault_api();
+    let request = Request::builder()
+        .uri("/")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let response = router
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bytes = collect_body(response).await;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["fault_api_enabled"], false);
+    let endpoints = value["endpoints"]
+        .as_array()
+        .expect("endpoints should be an array");
+    let endpoint_names: Vec<&str> = endpoints
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !endpoint_names.contains(&"/faults/database-latency"),
+        "disabled fault API was advertised: {endpoint_names:?}"
+    );
+}
+
+#[tokio::test]
+async fn fault_routes_require_bearer_token() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app();
+
+    let missing = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(missing)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+
+    let wrong = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", "Bearer wrong-token")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(wrong)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = Request::builder()
+        .uri("/faults/database-latency")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .oneshot(authorized)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn fault_expires_after_ttl_without_delete() {
+    let _guard = telemetry_test_guard().await;
+    let telemetry = Telemetry::with_counters(0, 0);
+    let router = router_with_fault_token(
+        test_pool(),
+        test_orders_client(),
+        Arc::new(gateway::server::FaultState::default()),
+        telemetry.clone(),
+        Some(FAULT_API_TOKEN),
+        "http://127.0.0.1:1/ready".to_string(),
+    );
+
+    let enable = Request::builder()
+        .uri("/faults/otel-collector?ttl_seconds=1&source=cli")
+        .method("POST")
+        .header("authorization", bearer_header())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(enable)
+        .await
+        .expect("service should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["ttl_seconds"].as_u64(), Some(1));
+    assert!(body["expires_at_unix_secs"].as_u64().is_some());
+
+    let ready = Request::builder()
+        .uri("/ready")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(ready)
+        .await
+        .expect("service should respond");
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["collector_down"], true);
+
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let ready = Request::builder()
+        .uri("/ready")
+        .method("GET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router.oneshot(ready).await.expect("service should respond");
+    let body: serde_json::Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+    assert_eq!(body["collector_down"], false);
+}
+
+#[tokio::test]
+async fn invalid_fault_ttl_is_rejected() {
+    let _guard = telemetry_test_guard().await;
+    let router = test_app();
+
+    for query in [
+        "ttl_seconds=0",
+        "ttl_seconds=3601",
+        "ttl_seconds=abc",
+        "source=other",
+    ] {
+        let request = Request::builder()
+            .uri(format!("/faults/database-latency?{query}"))
+            .method("POST")
+            .header("authorization", bearer_header())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service should respond");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "query: {query}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&collect_body(response).await).unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "expected JSON error for {query}: {body}"
+        );
+    }
+}
+
+#[test]
+fn audit_log_records_fault_toggles() {
+    let _guard = blocking_telemetry_test_guard();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = captured.clone();
+    let subscriber = json_subscriber(captured);
+
+    tracing::subscriber::with_default(subscriber, || {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        runtime.block_on(async {
+            let telemetry = Telemetry::with_counters(0, 0);
+            let router = router_with_fault_token(
+                test_pool(),
+                test_orders_client(),
+                Arc::new(gateway::server::FaultState::default()),
+                telemetry,
+                Some(FAULT_API_TOKEN),
+                "http://127.0.0.1:1/ready".to_string(),
+            );
+
+            let enable = Request::builder()
+                .uri("/faults/database-latency?ttl_seconds=1&source=cli")
+                .method("POST")
+                .header("authorization", bearer_header())
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router
+                .clone()
+                .oneshot(enable)
+                .await
+                .expect("service should respond");
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let disable = Request::builder()
+                .uri("/faults/database-latency?source=cli")
+                .method("DELETE")
+                .header("authorization", bearer_header())
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router
+                .oneshot(disable)
+                .await
+                .expect("service should respond");
+            assert_eq!(response.status(), StatusCode::OK);
+        });
+    });
+
+    let output = String::from_utf8_lossy(&captured_clone.lock().unwrap()).to_string();
+    let audit_events: Vec<serde_json::Value> = output
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|value: &serde_json::Value| {
+            value["target"].as_str() == Some("gateway::fault_audit")
+        })
+        .collect();
+    assert_eq!(audit_events.len(), 2, "unexpected audit output:\n{output}");
+    assert!(!output.contains(FAULT_API_TOKEN), "token leaked into log");
+
+    let enable = audit_events
+        .iter()
+        .find(|event| event["fields"]["action"].as_str() == Some("enable"))
+        .expect("enable audit event missing");
+    assert_eq!(enable["fields"]["fault"], "database-latency");
+    assert_eq!(enable["fields"]["source"], "cli");
+    assert_eq!(enable["fields"]["ttl_seconds"].as_u64(), Some(1));
+    assert!(enable["fields"]["expires_at_unix_secs"].as_u64().is_some());
+
+    let disable = audit_events
+        .iter()
+        .find(|event| event["fields"]["action"].as_str() == Some("disable"))
+        .expect("disable audit event missing");
+    assert_eq!(disable["fields"]["fault"], "database-latency");
+    assert_eq!(disable["fields"]["source"], "cli");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -970,12 +1623,16 @@ async fn log_and_trace_share_trace_id() {
                                     );
                                 }
                                 let trace_id = hex::encode(&span.trace_id);
+                                let span_id = hex::encode(&span.span_id);
+                                let parent_span_id = hex::encode(&span.parent_span_id);
                                 spans
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(OtlpSpan {
                                         name: span.name,
                                         trace_id,
+                                        span_id,
+                                        parent_span_id,
                                         attributes,
                                     });
                             }

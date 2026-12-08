@@ -9,7 +9,9 @@
 //! compares two saved experiment reports and prints metric deltas.
 
 mod compare;
+mod config;
 mod diagnose;
+mod grafana;
 mod loadgen;
 mod overhead;
 mod profile;
@@ -17,8 +19,11 @@ mod report;
 mod scenarios;
 mod sli;
 mod slo;
+mod target;
 pub mod telemetry;
 
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -26,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use clap::Subcommand;
+use rand::{distributions::Alphanumeric, Rng};
 use thiserror::Error;
+use tokio::runtime::Runtime;
 
 /// Top-level `renzu` command.
 #[derive(Debug, Parser)]
@@ -46,6 +53,10 @@ struct Cli {
 enum Command {
     /// Bring up the local observability environment.
     Up {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -55,6 +66,10 @@ enum Command {
     },
     /// Show the status of the local environment.
     Status {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -64,6 +79,10 @@ enum Command {
     },
     /// Tear down the local environment.
     Down {
+        /// Target environment: `local` (Docker Compose) or `k8s`
+        /// (Kubernetes via Kustomize).
+        #[arg(long, default_value = "local")]
+        target: String,
         /// Path to the compose file.
         ///
         /// Defaults to `compose.yaml` plus `compose.local.yaml` in the current
@@ -163,9 +182,20 @@ enum Command {
         /// Target URL for each request.
         #[arg(long, default_value = "http://127.0.0.1:8080/health")]
         url: String,
+        /// PID of the process to measure (defaults to measuring the CLI itself).
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Whether telemetry was enabled during measurement (for comparison).
+        #[arg(long, default_value = "true")]
+        telemetry_on: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value = "false")]
         json: bool,
+    },
+    /// Inspect and validate the resolved configuration.
+    Config {
+        #[command(subcommand)]
+        subcommand: config::ConfigCommand,
     },
 }
 
@@ -178,6 +208,9 @@ enum Scenario {
     Run {
         /// Name of the scenario to run.
         name: String,
+        /// Target environment: `local` (Docker Compose gateway) or a custom target name.
+        #[arg(long, default_value = "local")]
+        target: String,
     },
 }
 
@@ -204,6 +237,196 @@ impl CliError {
     }
 }
 
+/// Abstraction over environment orchestration backends.
+///
+/// `renzu` supports multiple target environments (`local` via Docker Compose,
+/// `k8s` via Kubernetes/Kustomize). The `Orchestrator` trait lets `up`,
+/// `status`, and `down` dispatch to the correct backend without free-form
+/// shell string construction.
+trait Orchestrator: std::fmt::Debug {
+    /// Bring the environment up.
+    fn up(&self) -> Result<ExitCode, CliError>;
+    /// Show the status of the environment.
+    fn status(&self) -> Result<ExitCode, CliError>;
+    /// Tear the environment down.
+    fn down(&self) -> Result<ExitCode, CliError>;
+}
+
+/// Docker Compose orchestrator for the `local` target.
+#[derive(Clone, Debug)]
+struct ComposeOrchestrator {
+    files: Vec<PathBuf>,
+}
+
+impl ComposeOrchestrator {
+    fn new(files: Vec<PathBuf>) -> Self {
+        Self { files }
+    }
+}
+
+impl Orchestrator for ComposeOrchestrator {
+    fn up(&self) -> Result<ExitCode, CliError> {
+        // Generate a git-ignored `.env` with random local credentials on first
+        // `up` so compose injects secrets instead of baked-in defaults.
+        ensure_env_file()?;
+        let output = run_docker_compose(&self.files, &["up", "-d"])?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "docker compose up -d failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let deadline = Instant::now() + UP_TIMEOUT;
+        loop {
+            let ps = run_docker_compose(&self.files, &["ps"])?;
+            let services = parse_compose_ps(&String::from_utf8_lossy(&ps.stdout));
+            if all_ready(&services) {
+                return Ok(ExitCode::from(0));
+            }
+            if Instant::now() >= deadline {
+                return Err(CliError::Orchestration(format!(
+                    "environment did not become healthy in time; not ready: {}",
+                    not_ready(&services)
+                )));
+            }
+            sleep(UP_POLL_INTERVAL);
+        }
+    }
+
+    fn status(&self) -> Result<ExitCode, CliError> {
+        let output = run_docker_compose(&self.files, &["ps"])?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "docker compose ps failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let services = parse_compose_ps(&String::from_utf8_lossy(&output.stdout));
+        println!("{:<20} HEALTH", "SERVICE");
+        for service in &services {
+            println!("{:<20} {}", service.service, service.health);
+        }
+        if all_ready(&services) {
+            Ok(ExitCode::from(0))
+        } else {
+            Err(CliError::Orchestration(
+                "one or more services are not healthy".to_string(),
+            ))
+        }
+    }
+
+    fn down(&self) -> Result<ExitCode, CliError> {
+        let output = run_docker_compose(&self.files, &["down"])?;
+        if output.status.success() {
+            Ok(ExitCode::from(0))
+        } else {
+            Err(CliError::Orchestration(format!(
+                "docker compose down failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )))
+        }
+    }
+}
+
+/// Kubernetes/Kustomize orchestrator for the `k8s` target.
+///
+/// Invokes `kubectl` with Kustomize overlays. Commands are built as argument
+/// arrays (never shell strings) to avoid injection and quoting issues.
+#[derive(Clone, Debug)]
+struct K8sOrchestrator {
+    kustomize_dir: PathBuf,
+}
+
+impl K8sOrchestrator {
+    fn new(kustomize_dir: PathBuf) -> Self {
+        Self { kustomize_dir }
+    }
+}
+
+impl Orchestrator for K8sOrchestrator {
+    fn up(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("apply")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl apply -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(ExitCode::from(0))
+    }
+
+    fn status(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("get")
+            .arg("all")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl get -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{stdout}");
+        Ok(ExitCode::from(0))
+    }
+
+    fn down(&self) -> Result<ExitCode, CliError> {
+        let output = std::process::Command::new("kubectl")
+            .arg("delete")
+            .arg("-k")
+            .arg(&self.kustomize_dir)
+            .output()
+            .map_err(|e| CliError::Orchestration(format!("failed to invoke kubectl: {e}")))?;
+        if !output.status.success() {
+            return Err(CliError::Orchestration(format!(
+                "kubectl delete -k {} failed: {}",
+                self.kustomize_dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(ExitCode::from(0))
+    }
+}
+
+/// Resolve the orchestrator for a given target environment.
+///
+/// Returns a trait object dispatching to `ComposeOrchestrator` for `local`
+/// or `K8sOrchestrator` for `k8s`.
+fn orchestrator_for_target(
+    target: &str,
+    config: &config::Config,
+) -> Result<Box<dyn Orchestrator>, CliError> {
+    match target {
+        "local" => {
+            let files = resolve_compose_files(config.compose_file.as_deref());
+            Ok(Box::new(ComposeOrchestrator::new(files)))
+        }
+        "k8s" => {
+            let kustomize_dir = config.kustomize_dir.clone().unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .join("deploy/kustomize/overlays/k8s")
+            });
+            Ok(Box::new(K8sOrchestrator::new(kustomize_dir)))
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown target: {other}; expected one of {:?}",
+            config::VALID_TARGETS
+        ))),
+    }
+}
+
 /// Compose file name used when no flag or environment variable provides one.
 const COMPOSE_DEFAULT_FILE: &str = "compose.yaml";
 
@@ -212,6 +435,9 @@ const COMPOSE_LOCAL_OVERLAY: &str = "compose.local.yaml";
 
 /// Environment variable overriding the default compose file path.
 const COMPOSE_FILE_ENV: &str = "RENZU_COMPOSE_FILE";
+
+/// Name of the git-ignored local environment file created by `renzu up`.
+const ENV_FILE_NAME: &str = ".env";
 
 /// Interval between health polls during `renzu up`.
 const UP_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -278,24 +504,81 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    match Cli::try_parse_from(args) {
-        Ok(cli) => dispatch(cli.command),
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
-            ExitCode::from(err.exit_code() as u8)
+            return ExitCode::from(err.exit_code() as u8);
         }
-    }
+    };
+
+    // Load configuration at startup so validation errors surface immediately
+    // for every command, before any handler runs.
+    let config = match config::Config::load() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    dispatch(cli.command, &config)
 }
 
 /// Dispatch a parsed command to its handler.
-fn dispatch(command: Command) -> ExitCode {
+fn dispatch(command: Command, config: &config::Config) -> ExitCode {
     match command {
-        Command::Up { compose_file } => run_or_report(|| run_up(compose_file)),
-        Command::Status { compose_file } => run_or_report(|| run_status(compose_file)),
-        Command::Down { compose_file } => run_or_report(|| run_down(compose_file)),
+        Command::Up {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.up()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
+        Command::Status {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.status()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
+        Command::Down {
+            target,
+            compose_file,
+        } => {
+            let config = config::Config {
+                compose_file,
+                ..config.clone()
+            };
+            match orchestrator_for_target(&target, &config) {
+                Ok(orchestrator) => run_or_report(|| orchestrator.down()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    err.exit_code()
+                }
+            }
+        }
         Command::Scenario(scenario) => match scenario {
             Scenario::List => run_or_report(scenario_list),
-            Scenario::Run { name } => run_or_report(|| scenario_run(&name)),
+            Scenario::Run { name, target } => run_or_report(|| scenario_run(&name, &target)),
         },
         Command::LoadTest {
             scenario,
@@ -333,10 +616,24 @@ fn dispatch(command: Command) -> ExitCode {
             rate,
             concurrency,
             url,
+            pid,
+            telemetry_on,
             json,
         } => run_or_report(move || {
-            measure_overhead_command(&scenario, duration, rate, concurrency, &url, json)
+            measure_overhead_command(
+                &scenario,
+                duration,
+                rate,
+                concurrency,
+                &url,
+                pid,
+                telemetry_on,
+                json,
+            )
         }),
+        Command::Config { subcommand } => match subcommand {
+            config::ConfigCommand::Validate => run_or_report(move || config_validate(config)),
+        },
     }
 }
 
@@ -389,6 +686,77 @@ fn run_docker_compose(files: &[PathBuf], args: &[&str]) -> Result<std::process::
             "failed to invoke docker compose: {err}"
         ))),
     }
+}
+
+/// Ensure a git-ignored `.env` with random local credentials exists.
+///
+/// Idempotent: an existing `.env` is never overwritten. Credentials are
+/// generated with the `rand` workspace dependency, so no new crate is
+/// required. The file is created with mode 0600 because it contains secrets.
+fn ensure_env_file() -> Result<(), CliError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::Orchestration(format!("current directory: {e}")))?;
+    let env_file = cwd.join(ENV_FILE_NAME);
+    if env_file.exists() {
+        return Ok(());
+    }
+    let mut rng = rand::thread_rng();
+    let contents = format!(
+        r#"# Renzu local credentials generated by `renzu up`.
+# This file is git-ignored and must never be committed.
+# Regenerate: delete `.env` and run `renzu up` again.
+
+GF_SECURITY_ADMIN_USER={}
+GF_SECURITY_ADMIN_PASSWORD={}
+
+# Grafana credentials used by the CLI to annotate experiment windows
+# (best-effort; annotations are skipped when these are unset).
+RENZU_GRAFANA_USER={}
+RENZU_GRAFANA_PASSWORD={}
+
+# Bearer token for the gateway fault-control API. Compose reads this `.env`
+# automatically, so the gateway and the host-side CLI must agree on the value.
+RENZU_FAULT_API_TOKEN={}
+
+# PostgreSQL credentials (inter-service only; host port publication is opt-in
+# via compose.local.yaml).
+RENZU_DB_USER={}
+RENZU_DB_PASSWORD={}
+
+# Non-secret configuration (overrides `.env.example` defaults when present).
+RENZU_CONFIG_FILE=renzu.json
+RENZU_FAULT_TTL_SECONDS=300
+RENZU_TEMPO_URL=http://127.0.0.1:3200
+RENZU_GRAFANA_URL=http://127.0.0.1:3000
+RENZU_REPORTS_DIR=./reports
+RENZU_ENVIRONMENT=local
+RENZU_LOG_LEVEL=info
+"#,
+        random_alnum(&mut rng, 16),
+        random_alnum(&mut rng, 32),
+        random_alnum(&mut rng, 16),
+        random_alnum(&mut rng, 32),
+        random_alnum(&mut rng, 32),
+        random_alnum(&mut rng, 16),
+        random_alnum(&mut rng, 32),
+    );
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&env_file)
+        .map_err(|e| CliError::Orchestration(format!("create {ENV_FILE_NAME}: {e}")))?;
+    std::io::Write::write_all(&mut file, contents.as_bytes())
+        .map_err(|e| CliError::Orchestration(format!("write {ENV_FILE_NAME}: {e}")))?;
+    Ok(())
+}
+
+/// Fill `len` characters with random alphanumeric values using `rng`.
+fn random_alnum(rng: &mut impl Rng, len: usize) -> String {
+    std::iter::repeat_with(|| rng.sample(Alphanumeric))
+        .take(len)
+        .map(char::from)
+        .collect()
 }
 
 /// Parse the plain-text output of `docker compose ps` into service states.
@@ -457,80 +825,6 @@ fn not_ready(services: &[ServiceStatus]) -> String {
         .join(", ")
 }
 
-/// Bring up the local observability environment.
-///
-/// Starts services with `docker compose up -d`, then polls `docker compose
-/// ps` until every service is ready or the timeout elapses.
-fn run_up(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["up", "-d"])?;
-    if !output.status.success() {
-        return Err(CliError::Orchestration(format!(
-            "docker compose up -d failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let deadline = Instant::now() + UP_TIMEOUT;
-    loop {
-        let ps = run_docker_compose(&files, &["ps"])?;
-        let services = parse_compose_ps(&String::from_utf8_lossy(&ps.stdout));
-        if all_ready(&services) {
-            return Ok(ExitCode::from(0));
-        }
-        if Instant::now() >= deadline {
-            return Err(CliError::Orchestration(format!(
-                "environment did not become healthy in time; not ready: {}",
-                not_ready(&services)
-            )));
-        }
-        sleep(UP_POLL_INTERVAL);
-    }
-}
-
-/// Show the status of the local environment.
-///
-/// Prints a service/health table and exits 0 only when every service is
-/// ready; exits 1 otherwise or when `docker compose ps` itself fails.
-fn run_status(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["ps"])?;
-    if !output.status.success() {
-        return Err(CliError::Orchestration(format!(
-            "docker compose ps failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let services = parse_compose_ps(&String::from_utf8_lossy(&output.stdout));
-    println!("{:<20} HEALTH", "SERVICE");
-    for service in &services {
-        println!("{:<20} {}", service.service, service.health);
-    }
-    if all_ready(&services) {
-        Ok(ExitCode::from(0))
-    } else {
-        Err(CliError::Orchestration(
-            "one or more services are not healthy".to_string(),
-        ))
-    }
-}
-
-/// Tear down the local environment.
-///
-/// Exits 0 only when `docker compose down` reports success; a failed
-/// cleanup is never reported as success.
-fn run_down(compose_file: Option<PathBuf>) -> Result<ExitCode, CliError> {
-    let files = resolve_compose_files(compose_file.as_deref());
-    let output = run_docker_compose(&files, &["down"])?;
-    if output.status.success() {
-        Ok(ExitCode::from(0))
-    } else {
-        Err(CliError::Orchestration(format!(
-            "docker compose down failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    }
-}
-
 /// List all available scenarios.
 fn scenario_list() -> Result<ExitCode, CliError> {
     let registry = scenarios::default_registry();
@@ -565,9 +859,10 @@ fn scenario_list() -> Result<ExitCode, CliError> {
     Ok(ExitCode::from(0))
 }
 
-/// Run a named scenario against the local environment.
-fn scenario_run(name: &str) -> Result<ExitCode, CliError> {
-    match scenarios::runner::run_scenario(name) {
+/// Run a named scenario against a target environment.
+fn scenario_run(name: &str, target: &str) -> Result<ExitCode, CliError> {
+    let runtime = Runtime::new().map_err(|e| CliError::Internal(format!("tokio runtime: {e}")))?;
+    match runtime.block_on(scenarios::runner::run_scenario(name, target)) {
         Ok(result) => {
             if result.success {
                 println!(
@@ -624,7 +919,10 @@ fn load_test(
         url,
     };
 
-    let mut result = match loadgen::run_load_test(&config) {
+    let mut result = match Runtime::new()
+        .map_err(|e| CliError::Internal(format!("tokio runtime: {e}")))?
+        .block_on(loadgen::run_load_test(&config))
+    {
         Ok(result) => result,
         Err(err) => return Err(err.to_cli_error()),
     };
@@ -899,15 +1197,26 @@ fn diagnose_command(run_id: &str, json: bool) -> Result<ExitCode, CliError> {
 ///
 /// Prints a human-readable table of CPU/memory deltas and throughput/error
 /// rate, or JSON with `--json`.
+#[allow(clippy::too_many_arguments)]
 fn measure_overhead_command(
     scenario: &str,
     duration: u64,
     rate: Option<u64>,
     concurrency: Option<u64>,
     url: &str,
+    pid: Option<u32>,
+    telemetry_on: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    match crate::overhead::measure_overhead(scenario, duration, rate, concurrency, url) {
+    match crate::overhead::measure_overhead(
+        scenario,
+        duration,
+        rate,
+        concurrency,
+        url,
+        pid,
+        telemetry_on,
+    ) {
         Ok(result) => {
             if json {
                 let json_str = serde_json::to_string_pretty(&result)
@@ -919,6 +1228,10 @@ fn measure_overhead_command(
                     result.scenario, result.duration_secs
                 );
                 println!("  target:            {}", result.url);
+                if let Some(pid) = result.measured_pid {
+                    println!("  measured pid:      {}", pid);
+                }
+                println!("  telemetry on:      {}", result.telemetry_on);
                 if let Some(rps) = result.rate_rps {
                     println!("  rate:              {} rps", rps);
                 }
@@ -946,5 +1259,181 @@ fn measure_overhead_command(
         Err(err) => Err(CliError::Orchestration(format!(
             "failed to measure overhead: {err}"
         ))),
+    }
+}
+
+/// Validate the resolved configuration and print a secret-redacted summary.
+///
+/// Validation errors are [`CliError::Usage`] (exit 2) so invalid configuration
+/// is clearly distinguished from orchestration failures (exit 1).
+fn config_validate(config: &config::Config) -> Result<ExitCode, CliError> {
+    config
+        .validate()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    println!("config OK");
+    println!("{config}");
+    Ok(ExitCode::from(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    static ENV_FILE_LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_ENV_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn ensure_env_file_creates_env_when_absent() {
+        let _guard = ENV_FILE_LOCK.lock().unwrap();
+        let dir = unique_temp_dir();
+        let prev = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(&dir);
+        assert!(!dir.join(ENV_FILE_NAME).exists());
+        ensure_env_file().expect("env generation should succeed");
+        let env_file = dir.join(ENV_FILE_NAME);
+        assert!(env_file.exists());
+        let contents = fs::read_to_string(&env_file).expect("read .env");
+        assert!(contents.contains("GF_SECURITY_ADMIN_USER="));
+        assert!(contents.contains("RENZU_FAULT_API_TOKEN="));
+        assert!(contents.contains("RENZU_DB_PASSWORD="));
+        assert!(
+            !contents.contains("admin"),
+            "no default credentials: {contents}"
+        );
+        assert!(
+            !contents.contains("local-fault-token"),
+            "no default token: {contents}"
+        );
+        let _ = std::env::set_current_dir(&prev);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_env_file_is_idempotent() {
+        let _guard = ENV_FILE_LOCK.lock().unwrap();
+        let dir = unique_temp_dir();
+        let prev = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(&dir);
+        fs::write(dir.join(ENV_FILE_NAME), "sentinel-content\n").expect("write sentinel");
+        ensure_env_file().expect("idempotent call should succeed");
+        let contents = fs::read_to_string(dir.join(ENV_FILE_NAME)).expect("read .env");
+        assert_eq!(
+            contents, "sentinel-content\n",
+            "existing .env must not be overwritten"
+        );
+        let _ = std::env::set_current_dir(&prev);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_env_file_is_mode_0600() {
+        let _guard = ENV_FILE_LOCK.lock().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir();
+        let prev = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(&dir);
+        ensure_env_file().expect("env generation should succeed");
+        let mode = fs::metadata(dir.join(ENV_FILE_NAME))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, ".env must be mode 0600");
+        let _ = std::env::set_current_dir(&prev);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestrator_for_target_accepts_local() {
+        let config = config::Config {
+            target: "local".to_string(),
+            ..base_test_config()
+        };
+        let result = orchestrator_for_target("local", &config);
+        assert!(
+            result.is_ok(),
+            "local target should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_accepts_k8s() {
+        let config = config::Config {
+            target: "k8s".to_string(),
+            kustomize_dir: Some(std::env::temp_dir().join("renzu-test-kustomize")),
+            ..base_test_config()
+        };
+        let result = orchestrator_for_target("k8s", &config);
+        assert!(
+            result.is_ok(),
+            "k8s target should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_rejects_invalid_target() {
+        let config = base_test_config();
+        let result = orchestrator_for_target("production", &config);
+        assert!(
+            result.is_err(),
+            "invalid target should fail: {:?}",
+            result.ok()
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("unknown target"),
+            "error should mention unknown target: {err}"
+        );
+    }
+
+    #[test]
+    fn orchestrator_for_target_uses_config_kustomize_dir() {
+        let custom = std::env::temp_dir().join("renzu-test-custom-kustomize");
+        let config = config::Config {
+            target: "k8s".to_string(),
+            kustomize_dir: Some(custom.clone()),
+            ..base_test_config()
+        };
+        let orchestrator =
+            orchestrator_for_target("k8s", &config).expect("k8s target should succeed");
+        // Call status which constructs kubectl args; verify it doesn't panic
+        // and returns an error (kubectl not available in test env).
+        let result = orchestrator.status();
+        assert!(
+            result.is_err(),
+            "kubectl status should error in test env: {:?}",
+            result.ok()
+        );
+    }
+
+    fn base_test_config() -> config::Config {
+        config::Config {
+            compose_file: None,
+            fault_api_token: None,
+            fault_ttl_seconds: Some(300),
+            target: "local".to_string(),
+            kustomize_dir: None,
+            registry: "ghcr.io/mavomen".to_string(),
+            tempo_url: "http://127.0.0.1:3200".to_string(),
+            grafana_url: "http://127.0.0.1:3000".to_string(),
+            grafana_user: None,
+            grafana_password: None,
+            reports_dir: "./reports".to_string(),
+            environment: "local".to_string(),
+            log_level: "info".to_string(),
+        }
+    }
+
+    fn unique_temp_dir() -> PathBuf {
+        let n = NEXT_ENV_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("renzu-env-test-{n}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
     }
 }
