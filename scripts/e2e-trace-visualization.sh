@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# E2E verification that traces flow into Tempo and are inspectable via the
-# Tempo API.
+# E2E verification that Tempo accepts and serves traces via its OTLP receiver
+# and query API.
 #
 # Prerequisites: docker compose is up and healthy (tempo).
 #   docker compose up -d
@@ -13,7 +13,12 @@ set -euo pipefail
 # The script sends a synthetic OTLP trace directly to Tempo's OTLP HTTP
 # receiver (127.0.0.1:4319), then polls the Tempo API until the trace is
 # retrievable by trace ID. It asserts the trace has a span with a name,
-# kind, and duration greater than zero. Compose is left running.
+# kind, and duration greater than zero.
+#
+# NOTE: this validates Tempo ingest/query directly with synthetic data. It does
+# not exercise application instrumentation or application-to-Tempo trace
+# delivery; that path is covered by e2e-log-trace-correlation.sh. Compose is
+# left running.
 
 TEMPO_HOST="127.0.0.1"
 TEMPO_PORT=3200
