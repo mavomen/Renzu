@@ -14,7 +14,9 @@ set -euo pipefail
 #   - the faulted run has a materially higher p95 latency;
 #   - `renzu compare` shows a positive p95 delta;
 #   - the injected fault is cleaned up after both runs;
-#   - a trace generated during the faulted workload is queryable in Tempo.
+#   - a trace generated during the faulted workload is queryable in Tempo with
+#     both gateway and orders spans, orders parented to the gateway span
+#     (two-service topology).
 #
 # A fresh temporary reports directory is used so the proof is isolated from
 # earlier runs. Compose is left running.
@@ -234,6 +236,7 @@ done
 trace_json=$(curl -sS --max-time 10 "${TEMPO_URL}/api/traces/${trace_id}") || \
     fail "Tempo did not return trace ${trace_id}"
 python3 - "$trace_json" "$trace_id" <<'PY'
+import base64
 import json
 import sys
 
@@ -242,26 +245,101 @@ try:
 except json.JSONDecodeError as exc:
     print(f"FAIL: Tempo response is not valid JSON: {exc}", file=sys.stderr)
     raise SystemExit(1)
-for batch in data.get("batches") or []:
-    for scope_span in batch.get("scopeSpans") or []:
-        for span in scope_span.get("spans") or []:
-            start = span.get("startTimeUnixNano") or 0
-            end = span.get("endTimeUnixNano") or 0
-            if isinstance(start, str):
-                try:
-                    start = int(start)
-                except ValueError:
-                    start = 0
-            if isinstance(end, str):
-                try:
-                    end = int(end)
-                except ValueError:
-                    end = 0
-            if span.get("name") and span.get("kind") and end > start:
-                print(f"PASS: trace {sys.argv[2]} queryable in Tempo with a timed span")
-                raise SystemExit(0)
-print(f"FAIL: trace {sys.argv[2]} has no span with name, kind, and duration > 0", file=sys.stderr)
-raise SystemExit(1)
+
+trace_id = sys.argv[2]
+
+
+def attribute_value(attribute):
+    value = attribute.get("value", {})
+    for key in ("stringValue", "intValue", "doubleValue", "boolValue"):
+        if key in value:
+            return str(value[key])
+    return ""
+
+
+def normalize_trace_id(value):
+    """Tempo returns OTLP JSON trace IDs as base64; Loki carries hex."""
+    raw = str(value).strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) == 16:
+            return decoded.hex()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def normalize_span_id(value):
+    """Tempo returns OTLP JSON span IDs as base64."""
+    raw = str(value).strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) == 8:
+            return decoded.hex()
+    except Exception:
+        pass
+    return raw.lower()
+
+
+def service_name(batch):
+    for attribute in batch.get("resource", {}).get("attributes", []):
+        if attribute.get("key") == "service.name":
+            value = attribute_value(attribute)
+            if value:
+                return value
+    for scope_span in batch.get("scopeSpans", []):
+        name = scope_span.get("scope", {}).get("name", "")
+        if name:
+            return name
+    return ""
+
+
+route_match = False
+gateway_span = None
+orders_span = None
+for batch in data.get("batches", []):
+    service = service_name(batch)
+    for scope_span in batch.get("scopeSpans", []):
+        for span in scope_span.get("spans", []):
+            if normalize_trace_id(span.get("traceId", "")) != trace_id:
+                continue
+            route_match = True
+            if span.get("name") != "http.request":
+                continue
+            attributes = {
+                attribute.get("key", ""): attribute_value(attribute)
+                for attribute in span.get("attributes", [])
+            }
+            if service == "gateway" and gateway_span is None:
+                gateway_span = span
+            if service == "orders" and orders_span is None:
+                orders_span = span
+
+if not route_match:
+    print(f"FAIL: no span in trace {trace_id} matches the faulted workload", file=sys.stderr)
+    raise SystemExit(1)
+
+if gateway_span is None or orders_span is None:
+    print(
+        f"FAIL: trace {trace_id} needs both gateway and orders spans; "
+        f"found gateway={gateway_span is not None}, orders={orders_span is not None}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+gateway_id = normalize_span_id(gateway_span.get("spanId", ""))
+orders_parent = normalize_span_id(orders_span.get("parentSpanId", ""))
+if not gateway_id or orders_parent != gateway_id:
+    print(
+        f"FAIL: orders span parent {orders_parent} does not match gateway span {gateway_id}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+print(
+    f"PASS: trace {trace_id} has gateway and orders spans with orders parented "
+    f"to gateway span {gateway_id}"
+)
 PY
 
 echo "==> incident investigation E2E verification complete"

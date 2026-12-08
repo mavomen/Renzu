@@ -14,6 +14,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GATEWAY_URL="${RENZU_GATEWAY_URL:-http://127.0.0.1:8080}"
 PROMETHEUS_URL="${RENZU_PROMETHEUS_URL:-http://127.0.0.1:9090}"
+TEMPO_URL="${RENZU_TEMPO_URL:-http://127.0.0.1:3200}"
 # Local-only token shared with the gateway fault API in compose.yaml.
 export RENZU_FAULT_API_TOKEN="${RENZU_FAULT_API_TOKEN:-local-fault-token}"
 REPORTS_DIR="${RENZU_REPORTS_DIR:-${REPO_ROOT}/reports}"
@@ -108,11 +109,14 @@ report_path="${REPORTS_DIR}/${run_id}.json"
 
 echo "==> asserting report ${report_path}"
 [[ -f "$report_path" ]] || fail "report file missing: ${report_path}"
-python3 - "$report_path" "$run_id" <<'PY'
+python3 - "$report_path" "$run_id" "$TEMPO_URL" <<'PY'
 import json
+import re
 import sys
+import time
+import urllib.request
 
-path, expected_run_id = sys.argv[1:]
+path, expected_run_id, tempo_url = sys.argv[1:4]
 
 try:
     with open(path, encoding="utf-8") as handle:
@@ -134,7 +138,46 @@ if not isinstance(report.get("telemetry_references"), list):
     print("FAIL: telemetry_references is missing or not a list", file=sys.stderr)
     raise SystemExit(1)
 
+# Extract Tempo trace IDs from telemetry_references and assert at least one
+# resolves in Tempo (PRD FR-07: reports include telemetry references that point
+# at real, queryable traces).
+trace_ids = []
+for ref in report.get("telemetry_references", []):
+    m = re.search(r"/api/traces/([0-9a-fA-F]+)", ref)
+    if m:
+        trace_ids.append(m.group(1).lower())
+
+if not trace_ids:
+    print("FAIL: no Tempo trace IDs found in telemetry_references", file=sys.stderr)
+    raise SystemExit(1)
+
+print(f"==> polling Tempo for telemetry reference trace resolution ({len(trace_ids)} candidates)")
+deadline = time.time() + 60
+resolved = None
+while time.time() < deadline and resolved is None:
+    for tid in trace_ids:
+        try:
+            with urllib.request.urlopen(
+                f"{tempo_url}/api/traces/{tid}", timeout=10
+            ) as resp:
+                data = json.loads(resp.read().decode())
+                if data.get("batches"):
+                    resolved = tid
+                    break
+        except Exception:
+            continue
+    if resolved is None:
+        time.sleep(3)
+
+if resolved is None:
+    print(
+        f"FAIL: no telemetry reference trace resolved in Tempo: {trace_ids}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
 print(f"PASS: report {expected_run_id} written with schema v1")
+print(f"PASS: telemetry reference trace {resolved} resolved in Tempo")
 PY
 
 echo "PASS: request metric is queryable in Prometheus"
