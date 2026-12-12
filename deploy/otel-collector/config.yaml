@@ -43,7 +43,7 @@ exporters:
       enabled: true
       num_consumers: 4
       queue_size: 10000
-      storage: file
+      storage: file_storage
     retry_on_failure:
       enabled: true
       max_interval: 120s
